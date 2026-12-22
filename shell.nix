@@ -18,6 +18,8 @@ pkgs.mkShell {
     libargon2
     fmt
     spdlog
+    sqlite
+    nlohmann_json
   ];
 }
 

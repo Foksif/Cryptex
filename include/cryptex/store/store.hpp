@@ -1,0 +1,235 @@
+#pragma once
+
+#include <argon2.h>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <fmt/core.h>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <spdlog/spdlog.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <string>
+#include <string_view>
+#include <termios.h>
+#include <unistd.h>
+
+namespace cryptex {
+
+class Store {
+public:
+  int initStore(int filepath_fd) {
+    std::uint32_t t_cost = 3;
+    std::uint32_t m_cost = 64 * 1024;
+    std::uint32_t parallelism = 1;
+
+    unsigned char dek[32];
+    unsigned char kek[32];
+    unsigned char salt[16];
+
+    if (RAND_priv_bytes(dek, 32) != 1) {
+      spdlog::critical("Не удалось сгенерировать DEK");
+      return 1;
+    }
+
+    if (RAND_bytes(salt, 16) != 1) {
+      spdlog::critical("Не удалось сгенерировать соль");
+      return 1;
+    }
+
+    std::string pass = readPassword();
+
+    int rc =
+        argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(), pass.size(),
+                          salt, sizeof(salt), kek, sizeof(kek));
+
+    if (rc != ARGON2_OK) {
+      spdlog::critical("Не удалось сгенерировать KEK");
+      return 1;
+    }
+
+    cleanseString(pass);
+
+    using CipherContext =
+        std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+
+    CipherContext ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+
+    if (!ctx) {
+      spdlog::critical("EVP_CIPHER_CTX_new failed");
+      return 1;
+    }
+
+    unsigned char nonce[12];
+    memset(nonce, 0, sizeof(nonce));
+
+    if (EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, kek,
+                           nonce) != 1) {
+      spdlog::critical("EncryptInit failed");
+      return 1;
+    }
+
+    unsigned char encrypted_dek[32];
+    unsigned char tag[16];
+
+    int len = 0;
+    int ciphertext_len = 0;
+
+    if (EVP_EncryptUpdate(ctx.get(), encrypted_dek, &len, dek, sizeof(dek)) !=
+        1) {
+      spdlog::critical("EncryptUpdate failed");
+      return 1;
+    }
+
+    ciphertext_len += len;
+
+    if (EVP_EncryptFinal_ex(ctx.get(), encrypted_dek + ciphertext_len, &len) !=
+        1) {
+      spdlog::critical("EncryptFinal failed");
+      return 1;
+    }
+
+    ciphertext_len += len;
+
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, sizeof(tag),
+                            tag) != 1) {
+      spdlog::critical("GET_TAG failed");
+      return 1;
+    }
+
+    OPENSSL_cleanse(dek, sizeof(dek));
+    OPENSSL_cleanse(kek, sizeof(kek));
+
+    nlohmann::json j;
+
+    j["type"] = "argon2id";
+    j["t_cost"] = t_cost;
+    j["m_cost"] = m_cost;
+    j["parallelism"] = parallelism;
+    j["salt"] = toBase64(salt, sizeof(salt));
+    j["edek"] = toBase64(encrypted_dek, sizeof(encrypted_dek));
+
+    std::string payload = j.dump();
+
+    int fd = openat(filepath_fd, ".cryptex", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd == -1) {
+      spdlog::critical("Error creating .cryptex file");
+      return 1;
+    }
+
+    if (write(fd, payload.data(), payload.size()) != payload.size()) {
+      spdlog::critical("Write error");
+      close(fd);
+      return 1;
+    }
+
+    close(fd);
+
+    sqlite3 *db = NULL;
+    char *err = NULL;
+
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+      if (db)
+        sqlite3_close(db);
+      return 1;
+    }
+
+    const char *init_sql =
+        "PRAGMA temp_store = MEMORY;\n"
+        "PRAGMA foreign_keys = ON;\n"
+        "\n"
+        "CREATE TABLE nodes (\n"
+        "  id         INTEGER PRIMARY KEY,\n"
+        "  parent_id  INTEGER REFERENCES nodes(id) ON DELETE CASCADE,\n"
+        "  name       TEXT    NOT NULL,\n"
+        "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1)),\n"
+        "  size       INTEGER NOT NULL DEFAULT 0,\n"
+        "  mtime      INTEGER NOT NULL DEFAULT 0,\n"
+        "  UNIQUE (parent_id, name)\n"
+        ");\n"
+        "\n"
+        "CREATE INDEX idx_nodes_parent ON nodes(parent_id);\n"
+        "\n"
+        "CREATE TABLE file_chunks (\n"
+        "  file_id   INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,\n"
+        "  seq       INTEGER NOT NULL,\n"
+        "  chunk_id  BLOB    NOT NULL,\n"
+        "  PRIMARY KEY (file_id, seq)\n"
+        ");\n"
+        "\n"
+        "CREATE INDEX idx_file_chunks_chunk ON "
+        "file_chunks(chunk_id);\n";
+
+    if (sqlite3_exec(db, init_sql, NULL, NULL, &err) != SQLITE_OK) {
+      spdlog::error("SQL error: {}", err ? err : "unknown");
+      sqlite3_free(err);
+      sqlite3_close(db);
+      return 1;
+    }
+
+    sqlite3_int64 db_size = 0;
+    unsigned char *raw_db = sqlite3_serialize(db, "main", &db_size, 0);
+    if (!raw_db) {
+      sqlite3_close(db);
+      return 1;
+    }
+
+    // Здесь шифруете raw_db[0 .. db_size - 1] через AEAD (nonce + AAD ->
+    // ciphertext + tag) и записываете результат на диск (open / write / fsync /
+    // close).
+
+    OPENSSL_cleanse(raw_db, (size_t)db_size);
+    sqlite3_free(raw_db);
+    sqlite3_close(db);
+
+    return 0;
+  }
+
+private:
+  std::string readPassword(std::string_view prompt = "Введите пароль: ") {
+    fmt::print("{}", prompt);
+    std::fflush(stdout);
+
+    termios oldt{};
+    tcgetattr(STDIN_FILENO, &oldt);
+
+    termios newt = oldt;
+    newt.c_lflag &= ~ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+    std::string pass;
+    std::getline(std::cin, pass);
+
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    fmt::print("\n");
+
+    return pass;
+  }
+
+  void cleanseString(std::string &s) noexcept {
+    if (!s.empty()) {
+      OPENSSL_cleanse(s.data(), s.size());
+    }
+    s.clear();
+    s.shrink_to_fit();
+  }
+
+  std::string toBase64(const unsigned char *data, size_t len) {
+    size_t out_len = 4 * ((len + 2) / 3);
+    std::string out(out_len, '\0');
+
+    int written = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(out.data()),
+                                  data, static_cast<int>(len));
+
+    if (written < 0) {
+      return {};
+    }
+    out.resize(static_cast<size_t>(written));
+    return out;
+  }
+};
+} // namespace cryptex
