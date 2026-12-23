@@ -1,7 +1,9 @@
 #pragma once
 
 #include <argon2.h>
+#include <cryptex/crypto/crypto.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fmt/core.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <string>
 #include <string_view>
+#include <sys/uio.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -178,9 +181,49 @@ public:
       return 1;
     }
 
-    // Здесь шифруете raw_db[0 .. db_size - 1] через AEAD (nonce + AAD ->
-    // ciphertext + tag) и записываете результат на диск (open / write / fsync /
-    // close).
+    EncryptInput drr;
+    drr.data = raw_db;
+    drr.data_size = db_size;
+    drr.dek = dek;
+
+    EncryptOutput otr;
+
+    otr.encdata = (unsigned char *)malloc(drr.data_size);
+    if (otr.encdata == 0) {
+      spdlog::critical("Ошибка выделения памяти");
+      return 1;
+    }
+
+    otr.encdata_capacity = drr.data_size;
+
+    if (encrypt_data(&drr, &otr) == 1) {
+      spdlog::critical("Encrypt db error");
+      return 1;
+    }
+
+    int dbfd =
+        openat(filepath_fd, "index.cryptex", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (dbfd == -1) {
+      spdlog::critical("Error creating index.cryptex file");
+      return 1;
+    }
+
+    iovec iov[3];
+    iov[0].iov_base = otr.tag;
+    iov[0].iov_len = TAG_SIZE;
+    iov[1].iov_base = otr.nonce;
+    iov[1].iov_len = NONCE_SIZE;
+    iov[2].iov_base = otr.encdata;
+    iov[2].iov_len = otr.encdata_size;
+
+    if (writev(dbfd, iov, sizeof(iov) / sizeof(iovec)) !=
+        otr.encdata_size + NONCE_SIZE + TAG_SIZE) {
+      spdlog::critical("Error writing index.cryptex file");
+      return 1;
+    }
+
+    close(dbfd);
+    free(otr.encdata);
 
     OPENSSL_cleanse(raw_db, (size_t)db_size);
     sqlite3_free(raw_db);

@@ -20,6 +20,7 @@ find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(fmt REQUIRED)
 find_package(spdlog REQUIRED)
+find_package(SQLite3 REQUIRED)
 
 pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 pkg_check_modules(ARGON2 REQUIRED IMPORTED_TARGET libargon2)
@@ -37,7 +38,7 @@ target_link_libraries(cryptexfs PRIVATE
     PkgConfig::FUSE3
     PkgConfig::ARGON2
     OpenSSL::Crypto
+    SQLite::SQLite3
     fmt::fmt
     spdlog::spdlog
 )
-
