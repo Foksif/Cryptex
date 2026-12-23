@@ -17,9 +17,13 @@
 #include <stdio.h>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <termios.h>
 #include <unistd.h>
+
+#define CRYPTEX_NAME ".cryptex"
 
 namespace cryptex {
 
@@ -104,7 +108,6 @@ public:
       return 1;
     }
 
-    OPENSSL_cleanse(dek, sizeof(dek));
     OPENSSL_cleanse(kek, sizeof(kek));
 
     nlohmann::json j;
@@ -115,6 +118,7 @@ public:
     j["parallelism"] = parallelism;
     j["salt"] = toBase64(salt, sizeof(salt));
     j["edek"] = toBase64(encrypted_dek, sizeof(encrypted_dek));
+    j["tag"] = toBase64(tag, sizeof(tag));
 
     std::string payload = j.dump();
 
@@ -225,9 +229,131 @@ public:
     close(dbfd);
     free(otr.encdata);
 
+    OPENSSL_cleanse(dek, sizeof(dek));
+
     OPENSSL_cleanse(raw_db, (size_t)db_size);
     sqlite3_free(raw_db);
     sqlite3_close(db);
+
+    return 0;
+  }
+
+  int mount(int dirfd, char *mountpath, bool foreground) {
+    int fdfd = openat(dirfd, CRYPTEX_NAME, O_RDONLY);
+    if (fdfd == -1) {
+      spdlog::critical("Error opening cryptex");
+      return 1;
+    }
+
+    struct stat sizebuf;
+
+    if (fstat(fdfd, &sizebuf) == -1) {
+      spdlog::critical("stat error");
+      return 1;
+    };
+
+    if (sizebuf.st_size <= 0) {
+      spdlog::critical("Cryptex is empty");
+      close(fdfd);
+      return 1;
+    }
+
+    void *mapping =
+        mmap(NULL, sizebuf.st_size, PROT_READ, MAP_POPULATE, fdfd, 0);
+
+    if (mapping == MAP_FAILED) {
+      spdlog::critical("Map failed");
+      close(fdfd);
+      return 1;
+    }
+
+    unsigned char *data = (unsigned char *)mapping;
+    ssize_t data_size = sizebuf.st_size;
+
+    nlohmann::json json;
+
+    try {
+      json = nlohmann::json::parse(data, data + data_size);
+    } catch (const nlohmann::json::parse_error &e) {
+      spdlog::critical("Invalid JSON: {}", e.what());
+      munmap(mapping, data_size);
+      close(fdfd);
+      return 1;
+    }
+
+    std::string esalt = json["salt"].get<std::string>();
+
+    unsigned char *bsalt = NULL;
+    size_t bsalt_size = 0;
+
+    if (base64_decode(esalt.c_str(), esalt.size(), &bsalt, &bsalt_size) != 0) {
+      return 1;
+    }
+
+    std::string pass = readPassword();
+
+    unsigned char kek[32];
+    std::uint32_t t_cost = json["t_cost"].get<std::uint32_t>();
+    std::uint32_t m_cost = json["m_cost"].get<std::uint32_t>();
+    std::uint32_t parallelism = json["parallelism"].get<std::uint32_t>();
+    unsigned char salt[16];
+
+    if (bsalt_size != sizeof(salt)) {
+      free(bsalt);
+      return 1;
+    }
+
+    memcpy(salt, bsalt, sizeof(salt));
+    free(bsalt);
+    bsalt = NULL;
+
+    int rc =
+        argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(), pass.size(),
+                          salt, sizeof(salt), kek, sizeof(kek));
+
+    if (rc != ARGON2_OK) {
+      spdlog::critical("Не удалось сгенерировать KEK");
+      return 1;
+    }
+
+    std::string etag = json["tag"].get<std::string>();
+    unsigned char *btag = NULL;
+    size_t btag_size = 0;
+
+    if (base64_decode(etag.c_str(), etag.size(), &btag, &btag_size) != 0) {
+      return 1;
+    }
+
+    cleanseString(pass);
+
+    unsigned char nonce[12];
+    memset(nonce, 0, sizeof(nonce));
+
+    DecryptInput di;
+    memcpy(di.dek, kek, sizeof(di.dek));
+    memcpy(di.nonce, nonce, sizeof(di.nonce));
+    memcpy(di.tag, btag, sizeof(di.tag));
+    free(btag);
+
+    std::string bedek = json["edek"].get<std::string>();
+    unsigned char *bdek = NULL;
+    size_t bdek_size = 0;
+
+    if (base64_decode(bedek.c_str(), bedek.size(), &bdek, &bdek_size) != 0) {
+      return 1;
+    }
+
+    di.encdata = bdek;
+    di.encdata_size = bdek_size;
+
+    DecryptOutput doo;
+    unsigned char *dek = (unsigned char *)malloc(bdek_size);
+    doo.data = dek;
+
+    if (decrypt_data(&di, &doo) == 1) {
+      spdlog::critical("Decrypt dek error");
+      return 1;
+    }
 
     return 0;
   }
@@ -273,6 +399,43 @@ private:
     }
     out.resize(static_cast<size_t>(written));
     return out;
+  }
+
+  int base64_decode(const char *input, size_t input_size,
+                    unsigned char **output, size_t *output_size) {
+    if (input == NULL || output == NULL || output_size == NULL)
+      return 1;
+
+    *output = NULL;
+    *output_size = 0;
+
+    if (input_size == 0 || input_size > INT_MAX)
+      return 1;
+
+    size_t capacity = (input_size / 4) * 3;
+
+    unsigned char *buffer = (unsigned char *)malloc(capacity);
+    if (buffer == NULL)
+      return 1;
+
+    int decoded_size =
+        EVP_DecodeBlock(buffer, (const unsigned char *)input, (int)input_size);
+
+    if (decoded_size < 0) {
+      free(buffer);
+      return 1;
+    }
+
+    if (input_size > 0 && input[input_size - 1] == '=')
+      decoded_size--;
+
+    if (input_size > 1 && input[input_size - 2] == '=')
+      decoded_size--;
+
+    *output = buffer;
+    *output_size = (size_t)decoded_size;
+
+    return 0;
   }
 };
 } // namespace cryptex
