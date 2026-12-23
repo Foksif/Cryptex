@@ -60,25 +60,13 @@ int encrypt_data(const struct EncryptInput *input,
   int len = 0;
   int ciphertext_len = 0;
 
-  if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1) {
+  if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, input->dek,
+                         output->nonce) != 1) {
     fprintf(stderr, "[encrypt] ERROR: EVP_EncryptInit_ex failed\n");
     goto err_ctx;
   }
 
   fprintf(stderr, "[encrypt] Cipher initialized\n");
-
-  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, NONCE_SIZE, NULL) !=
-      1) {
-    fprintf(stderr, "[encrypt] ERROR: setting nonce length failed\n");
-    goto err_ctx;
-  }
-
-  if (EVP_EncryptInit_ex(ctx, NULL, NULL, input->dek, output->nonce) != 1) {
-    fprintf(stderr, "[encrypt] ERROR: setting key and nonce failed\n");
-    goto err_ctx;
-  }
-
-  fprintf(stderr, "[encrypt] Key and nonce configured\n");
 
   if (EVP_EncryptUpdate(ctx, output->encdata, &len, input->data,
                         (int)input->data_size) != 1) {
@@ -178,25 +166,13 @@ int decrypt_data(const struct DecryptInput *input,
   int len = 0;
   int plaintext_len = 0;
 
-  if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1) {
+  if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, input->dek,
+                         input->nonce) != 1) {
     fprintf(stderr, "[decrypt] ERROR: EVP_DecryptInit_ex failed\n");
     goto err_ctx;
   }
 
   fprintf(stderr, "[decrypt] Cipher initialized\n");
-
-  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, NONCE_SIZE, NULL) !=
-      1) {
-    fprintf(stderr, "[decrypt] ERROR: setting nonce length failed\n");
-    goto err_ctx;
-  }
-
-  if (EVP_DecryptInit_ex(ctx, NULL, NULL, input->dek, input->nonce) != 1) {
-    fprintf(stderr, "[decrypt] ERROR: setting key and nonce failed\n");
-    goto err_ctx;
-  }
-
-  fprintf(stderr, "[decrypt] Key and nonce configured\n");
 
   if (EVP_DecryptUpdate(ctx, output->data, &len, input->encdata,
                         (int)input->encdata_size) != 1) {

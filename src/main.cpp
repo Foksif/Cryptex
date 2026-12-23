@@ -1,9 +1,12 @@
-#include "cryptex/cli/cli.hpp"
-#include "cryptex/store/store.hpp"
 #include <fcntl.h>
 #include <iostream>
 #include <spdlog/spdlog.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include "cryptex/cli/cli.hpp"
+#include "cryptex/store/fuse.hpp"
+#include "cryptex/store/store.hpp"
 
 int main(int argc, const char *argv[]) {
   cryptex::Cli cli;
@@ -18,13 +21,34 @@ int main(int argc, const char *argv[]) {
   cryptex::CliAction &action = *parsed;
 
   if (auto *cmd = std::get_if<cryptex::MountCommand>(&action)) {
-    // cmd->store_path, cmd->mountpoint, cmd->foreground
-    // При передаче дальше можно сделать std::move(*cmd)
+    int dirfd = open(cmd->store_path.c_str(), O_RDONLY | O_DIRECTORY | O_PATH);
+    if (dirfd == -1) {
+      std::cout << "Couldn't open store path: "
+                << std::system_category().message(errno) << std::endl;
+      return 1;
+    }
+    cryptex::Store store;
+
+    if (store.mount(dirfd, cmd->mountpoint ? cmd->mountpoint->c_str()
+                                           : cmd->store_path.c_str()) == 1) {
+      return 1;
+    };
+
+    if (!cmd->foreground) {
+      if (daemon(0, 0) == -1) {
+        std::cout << "Couldn't daemonize: "
+                  << std::system_category().message(errno) << std::endl;
+        return 1;
+      }
+    }
+
+    run_my_fs(cmd->mountpoint->c_str());
   } else if (auto *init = std::get_if<cryptex::InitCommand>(&action)) {
     std::filesystem::create_directories(init->store_path);
     int dirfd = open(init->store_path.c_str(), O_RDONLY | O_DIRECTORY | O_PATH);
-    if (dirfd == 1) {
-      std::cout << "Error idi nax" << "\n";
+    if (dirfd == -1) {
+      std::cout << "Couldn't open store path: "
+                << std::system_category().message(errno) << std::endl;
       return 1;
     }
     cryptex::Store store;
@@ -36,7 +60,7 @@ int main(int argc, const char *argv[]) {
     std::cout << "commands:" << "\n";
     return 0;
   } else if (std::holds_alternative<cryptex::VersionRequest>(action)) {
-    std::cout << "0.1" << "\n";
+    std::cout << "cryptex v0.1" << "\n";
     return 0;
   }
 }

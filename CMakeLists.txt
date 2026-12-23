@@ -38,7 +38,7 @@ target_link_libraries(cryptexfs PRIVATE
     PkgConfig::FUSE3
     PkgConfig::ARGON2
     OpenSSL::Crypto
-    SQLite::SQLite3
+    SQLite3::SQLite3
     fmt::fmt
     spdlog::spdlog
 )

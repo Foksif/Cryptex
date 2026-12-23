@@ -1,7 +1,6 @@
 #pragma once
 
 #include <argon2.h>
-#include <cryptex/crypto/crypto.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,12 +15,14 @@
 #include <sqlite3.h>
 #include <stdio.h>
 #include <string>
-#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <termios.h>
 #include <unistd.h>
+
+#include <cryptex/crypto/crypto.h>
+#include <cryptex/utils.hpp>
 
 #define CRYPTEX_NAME ".cryptex"
 
@@ -29,6 +30,9 @@ namespace cryptex {
 
 class Store {
 public:
+  sqlite3 *db;
+  unsigned char dek[32];
+
   int initStore(int filepath_fd) {
     std::uint32_t t_cost = 3;
     std::uint32_t m_cost = 64 * 1024;
@@ -48,18 +52,19 @@ public:
       return 1;
     }
 
-    std::string pass = readPassword();
+    {
+      std::string pass = readPassword();
 
-    int rc =
-        argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(), pass.size(),
-                          salt, sizeof(salt), kek, sizeof(kek));
+      int rc =
+          argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(),
+                            pass.size(), salt, sizeof(salt), kek, sizeof(kek));
+      if (rc != ARGON2_OK) {
+        spdlog::critical("Не удалось сгенерировать KEK");
+        return 1;
+      }
 
-    if (rc != ARGON2_OK) {
-      spdlog::critical("Не удалось сгенерировать KEK");
-      return 1;
+      OPENSSL_cleanse(pass.data(), pass.size());
     }
-
-    cleanseString(pass);
 
     using CipherContext =
         std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
@@ -128,9 +133,8 @@ public:
       return 1;
     }
 
-    if (write(fd, payload.data(), payload.size()) != payload.size()) {
+    if (write_all(fd, payload.data(), payload.size()) == -1) {
       spdlog::critical("Write error");
-      close(fd);
       return 1;
     }
 
@@ -148,7 +152,6 @@ public:
     const char *init_sql =
         "PRAGMA temp_store = MEMORY;\n"
         "PRAGMA foreign_keys = ON;\n"
-        "\n"
         "CREATE TABLE nodes (\n"
         "  id         INTEGER PRIMARY KEY,\n"
         "  parent_id  INTEGER REFERENCES nodes(id) ON DELETE CASCADE,\n"
@@ -157,19 +160,7 @@ public:
         "  size       INTEGER NOT NULL DEFAULT 0,\n"
         "  mtime      INTEGER NOT NULL DEFAULT 0,\n"
         "  UNIQUE (parent_id, name)\n"
-        ");\n"
-        "\n"
-        "CREATE INDEX idx_nodes_parent ON nodes(parent_id);\n"
-        "\n"
-        "CREATE TABLE file_chunks (\n"
-        "  file_id   INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,\n"
-        "  seq       INTEGER NOT NULL,\n"
-        "  chunk_id  BLOB    NOT NULL,\n"
-        "  PRIMARY KEY (file_id, seq)\n"
-        ");\n"
-        "\n"
-        "CREATE INDEX idx_file_chunks_chunk ON "
-        "file_chunks(chunk_id);\n";
+        ");\n";
 
     if (sqlite3_exec(db, init_sql, NULL, NULL, &err) != SQLITE_OK) {
       spdlog::error("SQL error: {}", err ? err : "unknown");
@@ -220,8 +211,7 @@ public:
     iov[2].iov_base = otr.encdata;
     iov[2].iov_len = otr.encdata_size;
 
-    if (writev(dbfd, iov, sizeof(iov) / sizeof(iovec)) !=
-        otr.encdata_size + NONCE_SIZE + TAG_SIZE) {
+    if (writev_all(dbfd, iov, sizeof(iov) / sizeof(iovec)) == -1) {
       spdlog::critical("Error writing index.cryptex file");
       return 1;
     }
@@ -230,15 +220,13 @@ public:
     free(otr.encdata);
 
     OPENSSL_cleanse(dek, sizeof(dek));
-
-    OPENSSL_cleanse(raw_db, (size_t)db_size);
     sqlite3_free(raw_db);
     sqlite3_close(db);
 
     return 0;
   }
 
-  int mount(int dirfd, char *mountpath, bool foreground) {
+  int mount(int dirfd, const char *mountpath) {
     int fdfd = openat(dirfd, CRYPTEX_NAME, O_RDONLY);
     if (fdfd == -1) {
       spdlog::critical("Error opening cryptex");
@@ -258,8 +246,8 @@ public:
       return 1;
     }
 
-    void *mapping =
-        mmap(NULL, sizebuf.st_size, PROT_READ, MAP_POPULATE, fdfd, 0);
+    void *mapping = mmap(NULL, sizebuf.st_size, PROT_READ,
+                         MAP_SHARED | MAP_POPULATE, fdfd, 0);
 
     if (mapping == MAP_FAILED) {
       spdlog::critical("Map failed");
@@ -268,7 +256,7 @@ public:
     }
 
     unsigned char *data = (unsigned char *)mapping;
-    ssize_t data_size = sizebuf.st_size;
+    size_t data_size = sizebuf.st_size;
 
     nlohmann::json json;
 
@@ -280,6 +268,7 @@ public:
       close(fdfd);
       return 1;
     }
+    munmap(mapping, data_size);
 
     std::string esalt = json["salt"].get<std::string>();
 
@@ -324,7 +313,7 @@ public:
       return 1;
     }
 
-    cleanseString(pass);
+    OPENSSL_cleanse(pass.data(), pass.size());
 
     unsigned char nonce[12];
     memset(nonce, 0, sizeof(nonce));
@@ -355,13 +344,80 @@ public:
       return 1;
     }
 
+    int index_filefd = openat(dirfd, "index.cryptex", O_RDONLY);
+    if (index_filefd == -1) {
+      spdlog::critical("Cannot open index.cryptex");
+      return 1;
+    }
+
+    struct stat indexstat;
+
+    if (fstat(index_filefd, &indexstat) == -1) {
+      spdlog::critical("stat error");
+      return 1;
+    };
+
+    if (indexstat.st_size <= 0) {
+      spdlog::critical("Cryptex is empty");
+      close(index_filefd);
+      return 1;
+    }
+
+    void *indexmmap = mmap(NULL, indexstat.st_size, PROT_READ,
+                           MAP_SHARED | MAP_POPULATE, index_filefd, 0);
+
+    if (indexmmap == MAP_FAILED) {
+      spdlog::critical("Map failed");
+      close(fdfd);
+      return 1;
+    }
+
+    DecryptInput input;
+    memcpy(input.tag, indexmmap, sizeof(input.tag));
+    memcpy(input.nonce, (unsigned char *)indexmmap + sizeof(input.tag),
+           sizeof(input.nonce));
+    memcpy(input.dek, dek, sizeof(input.dek));
+
+    input.encdata =
+        (unsigned char *)indexmmap + sizeof(input.tag) + sizeof(input.nonce);
+    input.encdata_size =
+        indexstat.st_size - sizeof(input.tag) - sizeof(input.nonce);
+
+    DecryptOutput output;
+    output.data = (unsigned char *)sqlite3_malloc64(input.encdata_size);
+    output.data_capacity = input.encdata_size;
+
+    if (decrypt_data(&input, &output) == 1) {
+      spdlog::critical("Decrypt index error");
+      return 1;
+    }
+
+    munmap(indexmmap, indexstat.st_size);
+
+    sqlite3 *db = NULL;
+    rc = sqlite3_open(":memory:", &db);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
+
+    unsigned int flags =
+        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE;
+    rc = sqlite3_deserialize(db, "main", output.data,
+                             (sqlite3_int64)output.data_size,
+                             (sqlite3_int64)output.data_size, flags);
+    if (rc != SQLITE_OK) {
+      sqlite3_close(db);
+      return 1;
+    }
+
+    this->db = db;
+    memcpy(this->dek, dek, sizeof(this->dek));
     return 0;
   }
 
 private:
-  std::string readPassword(std::string_view prompt = "Введите пароль: ") {
-    fmt::print("{}", prompt);
-    std::fflush(stdout);
+  std::string readPassword() {
+    std::cout << "Введите пароль: " << std::flush;
 
     termios oldt{};
     tcgetattr(STDIN_FILENO, &oldt);
@@ -374,17 +430,9 @@ private:
     std::getline(std::cin, pass);
 
     tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    fmt::print("\n");
+    std::cout << "\n";
 
     return pass;
-  }
-
-  void cleanseString(std::string &s) noexcept {
-    if (!s.empty()) {
-      OPENSSL_cleanse(s.data(), s.size());
-    }
-    s.clear();
-    s.shrink_to_fit();
   }
 
   std::string toBase64(const unsigned char *data, size_t len) {
