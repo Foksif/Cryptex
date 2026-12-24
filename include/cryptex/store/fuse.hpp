@@ -242,7 +242,7 @@ private:
     }
 
     sqlite3_int64 current_id = 1;
-    int current_isdir = 0;
+    int current_isdir = 1;
 
     std::string copy(path);
     char *saveptr = nullptr;
