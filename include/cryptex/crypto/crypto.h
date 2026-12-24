@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define DEK_SIZE 32
-#define NONCE_SIZE 12
+#define NONCE_SIZE 16
 #define TAG_SIZE 16
 
 struct EncryptInput {

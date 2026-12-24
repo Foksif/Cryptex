@@ -1,7 +1,12 @@
+#include "cryptex/crypto/crypto.h"
+#include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <ctime>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #define FUSE_USE_VERSION 31
 
 #include <assert.h>
@@ -21,16 +26,15 @@ private:
 
 public:
   const char *mountpoint;
+  uint16_t uid;
+  uint16_t gid;
 
   Fuse(Store store, const char *mountpoint)
       : store(store), mountpoint(mountpoint) {}
 
   static void *hello_init(struct fuse_conn_info *conn,
                           struct fuse_config *cfg) {
-    cfg->kernel_cache = 0;
-    cfg->entry_timeout = 0;
-    cfg->attr_timeout = 0;
-    cfg->negative_timeout = 0;
+    cfg->kernel_cache = 1;
 
     // fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
     // fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
@@ -79,19 +83,18 @@ public:
     if (rc == SQLITE_ROW) {
       sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
       struct timespec mtim{sqlite3_column_int64(stmt, 1)};
+      stbuf->st_uid = self->uid;
+      stbuf->st_gid = self->gid;
+      stbuf->st_size = size;
+      stbuf->st_mtim = mtim;
+      stbuf->st_ino = node_id;
 
       if (is_dir) {
-        stbuf->st_mode = S_IFDIR | 0755;
+        stbuf->st_mode = S_IFDIR | 0700;
         stbuf->st_nlink = 2;
-        stbuf->st_size = 0;
-        stbuf->st_mtim = mtim;
-        stbuf->st_ino = node_id;
       } else {
-        stbuf->st_mode = S_IFREG | 0444;
+        stbuf->st_mode = S_IFREG | 0600;
         stbuf->st_nlink = 1;
-        stbuf->st_size = size;
-        stbuf->st_mtim = mtim;
-        stbuf->st_ino = node_id;
       }
 
     } else if (rc == SQLITE_DONE) {
@@ -172,11 +175,16 @@ public:
   static int hello_open(const char *path, struct fuse_file_info *fi) {
     spdlog::info("EVENT: open {}", path);
 
-    if (strcmp(path + 1, "hello") != 0)
-      return -ENOENT;
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
 
-    if ((fi->flags & O_ACCMODE) != O_RDONLY)
-      return -EACCES;
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
 
     return 0;
   }
@@ -185,20 +193,81 @@ public:
                         struct fuse_file_info *fi) {
     size_t len;
     (void)fi;
-    spdlog::info("EVENT: read {}", path);
+    spdlog::info("EVENT: read {}, size: {}, by: {}", path, size, offset);
 
-    if (strcmp(path + 1, "hello") != 0)
-      return -ENOENT;
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
 
-    len = strlen("cryptex");
-    if (offset < len) {
-      if (offset + size > len)
-        size = len - offset;
-      memcpy(buf, &"cryptex" + offset, size);
-    } else
-      size = 0;
+    sqlite3_int64 node_id;
+    int is_dir;
 
-    return size;
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    uint32_t seq = (off_t)offset / 1024;
+    uint32_t size_read =
+        std::min((uint32_t)(1024 - (offset % 1024)), (uint32_t)size);
+
+    const char chunks[] = "chunks/";
+    char filename[16 + sizeof(chunks)];
+    memcpy(filename, chunks, sizeof(chunks) - 1);
+    filename[sizeof(chunks) - 1 + 16] = '\0';
+
+    if (encrypt_filename(node_id, seq, self->store.getDEK(),
+                         filename + sizeof(chunks) - 1) != 0) {
+      spdlog::error("Cannot encrypt filename");
+      return -EIO;
+    }
+    spdlog::info("Encrypted chunkpath: {}", filename);
+
+    int chunk_fd = openat(self->store.getFilepathFD(), filename, O_RDONLY);
+    if (chunk_fd == -1) {
+      spdlog::critical("Couldn't open chunk file: {}",
+                       std::system_category().message(errno));
+      return -EIO;
+    }
+
+    struct stat sizebuf;
+
+    if (fstat(chunk_fd, &sizebuf) == -1) {
+      spdlog::critical("stat error");
+      return -EIO;
+    };
+
+    if (sizebuf.st_size <= 0) {
+      spdlog::critical("Chunk is empty");
+      close(chunk_fd);
+      return -EIO;
+    }
+
+    void *mapping = mmap(NULL, sizebuf.st_size, PROT_READ,
+                         MAP_SHARED | MAP_POPULATE, chunk_fd, 0);
+
+    DecryptInput input;
+    memcpy(input.tag, mapping, sizeof(input.tag));
+    memcpy(input.nonce, (char *)mapping + sizeof(input.tag),
+           sizeof(input.nonce));
+    memcpy(input.dek, self->store.getDEK(), sizeof(input.dek));
+    input.encdata =
+        (unsigned char *)mapping + sizeof(input.tag) + sizeof(input.nonce);
+    input.encdata_size =
+        sizebuf.st_size - sizeof(input.tag) - sizeof(input.nonce);
+
+    DecryptOutput output;
+    output.data = (unsigned char *)buf;
+    output.data_capacity = input.encdata_size;
+
+    if (decrypt_data(&input, &output) == 1) {
+      spdlog::critical("Decrypt index error");
+      return -EIO;
+    }
+
+    munmap(mapping, sizebuf.st_size);
+    close(chunk_fd);
+
+    return size_read;
   }
 
   static inline const struct fuse_operations hello_oper = {
@@ -210,10 +279,13 @@ public:
   };
 
   inline int run_my_fs() {
-    char *argv[] = {(char *)"cryptex", (char *)"-d", nullptr};
-    struct fuse_args args = FUSE_ARGS_INIT(2, argv);
+    char *argv[] = {(char *)"cryptex", nullptr};
+    struct fuse_args args = FUSE_ARGS_INIT(1, argv);
     struct fuse *fuse;
     int ret = 1;
+
+    this->uid = getuid();
+    this->gid = getgid();
 
     fuse = fuse_new(&args, &hello_oper, sizeof(hello_oper), this);
     if (!fuse)

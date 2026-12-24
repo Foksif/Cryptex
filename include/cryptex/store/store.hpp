@@ -32,11 +32,14 @@ class Store {
 private:
   sqlite3 *db;
   unsigned char dek[32];
+  int filepath_fd;
 
 public:
   sqlite3 *getDB() const { return db; }
 
   const unsigned char *getDEK() const { return dek; }
+
+  const int getFilepathFD() const { return filepath_fd; }
 
 public:
   int initStore(int filepath_fd) {
@@ -82,7 +85,7 @@ public:
       return 1;
     }
 
-    unsigned char nonce[12];
+    unsigned char nonce[NONCE_SIZE];
     memset(nonce, 0, sizeof(nonce));
 
     if (EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, kek,
@@ -293,6 +296,7 @@ public:
   }
 
   int mount(int dirfd, const char *mountpath) {
+    this->filepath_fd = dirfd;
     int fdfd = openat(dirfd, CRYPTEX_NAME, O_RDONLY);
     if (fdfd == -1) {
       spdlog::critical("Error opening cryptex");
@@ -381,7 +385,7 @@ public:
 
     OPENSSL_cleanse(pass.data(), pass.size());
 
-    unsigned char nonce[12];
+    unsigned char nonce[NONCE_SIZE];
     memset(nonce, 0, sizeof(nonce));
 
     DecryptInput di;

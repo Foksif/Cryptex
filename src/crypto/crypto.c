@@ -96,11 +96,7 @@ int encrypt_data(const struct EncryptInput *input,
     goto err_ctx;
   }
 
-  fprintf(stderr, "[encrypt] Authentication tag generated\n");
-
   EVP_CIPHER_CTX_free(ctx);
-
-  fprintf(stderr, "[encrypt] SUCCESS\n");
   return 0;
 
 err_ctx:
@@ -206,8 +202,6 @@ int decrypt_data(const struct DecryptInput *input,
   fprintf(stderr, "[decrypt] Final plaintext size: %d bytes\n", plaintext_len);
 
   EVP_CIPHER_CTX_free(ctx);
-
-  fprintf(stderr, "[decrypt] SUCCESS\n");
   return 0;
 
 err_ctx:
@@ -234,7 +228,7 @@ int encrypt_filename(const uint64_t id, const uint32_t seq,
   memcpy(buf, &id, sizeof(id));
   memcpy(buf + sizeof(id), &seq, sizeof(seq));
 
-  unsigned char nonce[12];
+  unsigned char nonce[NONCE_SIZE];
   memset(nonce, 0, sizeof(nonce));
 
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
