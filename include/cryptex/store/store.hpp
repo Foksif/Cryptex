@@ -169,7 +169,8 @@ public:
              "  id         INTEGER PRIMARY KEY,\n"
              "  parent_id  INTEGER REFERENCES nodes(id) ON DELETE CASCADE,\n"
              "  name       TEXT    NOT NULL,\n"
-             "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1)),\n"
+             "  symlinkto  TEXT    DEFAULT NULL,\n"
+             "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1, 2)),\n"
              "  size       INTEGER NOT NULL DEFAULT 0,\n"
              "  mtime      INTEGER NOT NULL DEFAULT (unixepoch()),\n"
              "  UNIQUE (parent_id, name)\n"
@@ -177,6 +178,13 @@ public:
              "INSERT INTO nodes (id, parent_id, name, is_dir, size) VALUES "
              "(1, NULL, '', 1, 0), (2, 1, 'hello_world', 0, %zu);",
              sizeof(hello_world) - 1);
+
+    /*
+     * is_dir
+     * 0 = file
+     * 1 = dir
+     * 2 = symlink
+     */
 
     if (sqlite3_exec(db, init_sql, NULL, NULL, &err) != SQLITE_OK) {
       spdlog::error("SQL error: {}", err ? err : "unknown");

@@ -88,6 +88,8 @@ public:
       stbuf->st_size = size;
       stbuf->st_mtim = mtim;
       stbuf->st_ino = node_id;
+      stbuf->st_blksize = 1024;
+      stbuf->st_blocks = size / 1024 + (size % 1024 > 0);
 
       if (is_dir) {
         stbuf->st_mode = S_IFDIR | 0700;
