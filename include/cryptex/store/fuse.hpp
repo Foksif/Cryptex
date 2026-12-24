@@ -66,7 +66,7 @@ public:
       return -ret;
     }
 
-    const char *sql = "SELECT size, mtime FROM nodes "
+    const char *sql = "SELECT size, mtime, length(chunks) FROM nodes "
                       "WHERE id = ?1;";
 
     sqlite3_stmt *stmt = nullptr;
@@ -83,13 +83,15 @@ public:
     if (rc == SQLITE_ROW) {
       sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
       struct timespec mtim{sqlite3_column_int64(stmt, 1)};
+      sqlite3_int64 chunks_length = sqlite3_column_int64(stmt, 2);
+
       stbuf->st_uid = self->uid;
       stbuf->st_gid = self->gid;
       stbuf->st_size = size;
       stbuf->st_mtim = mtim;
       stbuf->st_ino = node_id;
       stbuf->st_blksize = 1024;
-      stbuf->st_blocks = size / 1024 + (size % 1024 > 0);
+      stbuf->st_blocks = chunks_length / 6 * 2;
 
       if (is_dir) {
         stbuf->st_mode = S_IFDIR | 0700;
@@ -209,65 +211,105 @@ public:
     }
 
     uint32_t seq = (off_t)offset / 1024;
-    uint32_t size_read =
-        std::min((uint32_t)(1024 - (offset % 1024)), (uint32_t)size);
+    uint16_t size_read =
+        std::min((uint16_t)(1024 - (offset % 1024)), (uint16_t)size);
+    uint16_t size_to_read = 0;
 
-    const char chunks[] = "chunks/";
-    char filename[16 + sizeof(chunks)];
-    memcpy(filename, chunks, sizeof(chunks) - 1);
-    filename[sizeof(chunks) - 1 + 16] = '\0';
+    const char *sql = "SELECT size, chunks FROM nodes "
+                      "WHERE id = ?1;";
 
-    if (encrypt_filename(node_id, seq, self->store.getDEK(),
-                         filename + sizeof(chunks) - 1) != 0) {
-      spdlog::error("Cannot encrypt filename");
-      return -EIO;
-    }
-    spdlog::info("Encrypted chunkpath: {}", filename);
+    sqlite3_stmt *stmt = nullptr;
 
-    int chunk_fd = openat(self->store.getFilepathFD(), filename, O_RDONLY);
-    if (chunk_fd == -1) {
-      spdlog::critical("Couldn't open chunk file: {}",
-                       std::system_category().message(errno));
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
       return -EIO;
     }
 
-    struct stat sizebuf;
+    sqlite3_bind_int64(stmt, 1, node_id);
 
-    if (fstat(chunk_fd, &sizebuf) == -1) {
-      spdlog::critical("stat error");
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
+      const unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 1);
+      int blob_size = sqlite3_column_bytes(stmt, 1);
+
+      size_read = std::min(size_read, (uint16_t)(size - offset));
+
+      uint32_t chunk_seq;
+      uint16_t chunk_size;
+      for (int i = 0; i + 6 <= blob_size; i += 6) {
+        memcpy(&seq, blob + i, sizeof(seq));
+        memcpy(&chunk_size, blob + i + sizeof(seq), sizeof(chunk_size));
+
+        chunk_seq = le32toh(chunk_seq);
+        chunk_size = le16toh(chunk_size);
+
+        if (chunk_seq > seq)
+          break;
+
+        if (chunk_seq == seq) {
+          size_to_read = chunk_size;
+          break;
+        }
+      }
+    } else if (rc == SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
       return -EIO;
-    };
+    } else {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    }
 
-    if (sizebuf.st_size <= 0) {
-      spdlog::critical("Chunk is empty");
+    if (size_to_read > 0) {
+      const char chunks[] = "chunks/";
+      char filename[16 + sizeof(chunks)];
+      memcpy(filename, chunks, sizeof(chunks) - 1);
+      filename[sizeof(chunks) - 1 + 16] = '\0';
+
+      if (encrypt_filename(node_id, seq, self->store.getDEK(),
+                           filename + sizeof(chunks) - 1) != 0) {
+        spdlog::error("Cannot encrypt filename");
+        return -EIO;
+      }
+      spdlog::info("Encrypted chunkpath: {}", filename);
+
+      int chunk_fd = openat(self->store.getFilepathFD(), filename, O_RDONLY);
+      if (chunk_fd == -1) {
+        spdlog::critical("Couldn't open chunk file: {}",
+                         std::system_category().message(errno));
+        return -EIO;
+      }
+
+      uint32_t filesize = TAG_SIZE + NONCE_SIZE + size_to_read;
+      void *mapping = mmap(NULL, filesize, PROT_READ, MAP_SHARED | MAP_POPULATE,
+                           chunk_fd, 0);
       close(chunk_fd);
-      return -EIO;
+
+      DecryptInput input;
+      memcpy(input.tag, mapping, sizeof(input.tag));
+      memcpy(input.nonce, (char *)mapping + sizeof(input.tag),
+             sizeof(input.nonce));
+      memcpy(input.dek, self->store.getDEK(), sizeof(input.dek));
+      input.encdata =
+          (unsigned char *)mapping + sizeof(input.tag) + sizeof(input.nonce);
+      input.encdata_size = filesize - sizeof(input.tag) - sizeof(input.nonce);
+
+      DecryptOutput output;
+      output.data = (unsigned char *)buf;
+      output.data_capacity = input.encdata_size;
+
+      if (decrypt_data(&input, &output) == 1) {
+        spdlog::critical("Decrypt index error");
+        return -EIO;
+      }
+
+      munmap(mapping, filesize);
     }
 
-    void *mapping = mmap(NULL, sizebuf.st_size, PROT_READ,
-                         MAP_SHARED | MAP_POPULATE, chunk_fd, 0);
-
-    DecryptInput input;
-    memcpy(input.tag, mapping, sizeof(input.tag));
-    memcpy(input.nonce, (char *)mapping + sizeof(input.tag),
-           sizeof(input.nonce));
-    memcpy(input.dek, self->store.getDEK(), sizeof(input.dek));
-    input.encdata =
-        (unsigned char *)mapping + sizeof(input.tag) + sizeof(input.nonce);
-    input.encdata_size =
-        sizebuf.st_size - sizeof(input.tag) - sizeof(input.nonce);
-
-    DecryptOutput output;
-    output.data = (unsigned char *)buf;
-    output.data_capacity = input.encdata_size;
-
-    if (decrypt_data(&input, &output) == 1) {
-      spdlog::critical("Decrypt index error");
-      return -EIO;
-    }
-
-    munmap(mapping, sizebuf.st_size);
-    close(chunk_fd);
+    memset(buf + size_to_read, 0, size_read - size_to_read);
 
     return size_read;
   }

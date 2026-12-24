@@ -51,8 +51,6 @@ int encrypt_data(const struct EncryptInput *input,
     goto err;
   }
 
-  fprintf(stderr, "[encrypt] Nonce generated\n");
-
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (ctx == NULL) {
     fprintf(stderr, "[encrypt] ERROR: EVP_CIPHER_CTX_new failed\n");
@@ -77,8 +75,6 @@ int encrypt_data(const struct EncryptInput *input,
   }
 
   ciphertext_len = len;
-
-  fprintf(stderr, "[encrypt] Encrypted: %d bytes\n", ciphertext_len);
 
   if (EVP_EncryptFinal_ex(ctx, output->encdata + ciphertext_len, &len) != 1) {
     fprintf(stderr, "[encrypt] ERROR: EVP_EncryptFinal_ex failed\n");
@@ -170,8 +166,6 @@ int decrypt_data(const struct DecryptInput *input,
     goto err_ctx;
   }
 
-  fprintf(stderr, "[decrypt] Cipher initialized\n");
-
   if (EVP_DecryptUpdate(ctx, output->data, &len, input->encdata,
                         (int)input->encdata_size) != 1) {
     fprintf(stderr, "[decrypt] ERROR: EVP_DecryptUpdate failed\n");
@@ -180,16 +174,13 @@ int decrypt_data(const struct DecryptInput *input,
 
   plaintext_len = len;
 
-  fprintf(stderr, "[decrypt] Decrypted: %d bytes (authentication pending)\n",
-          plaintext_len);
+  fprintf(stderr, "[decrypt] Decrypted: %d bytes\n", plaintext_len);
 
   if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, TAG_SIZE,
                           (void *)input->tag) != 1) {
     fprintf(stderr, "[decrypt] ERROR: setting authentication tag failed\n");
     goto err_ctx;
   }
-
-  fprintf(stderr, "[decrypt] Authentication tag configured\n");
 
   if (EVP_DecryptFinal_ex(ctx, output->data + plaintext_len, &len) != 1) {
     fprintf(stderr, "[decrypt] ERROR: authentication failed or invalid data\n");
@@ -198,8 +189,6 @@ int decrypt_data(const struct DecryptInput *input,
 
   plaintext_len += len;
   output->data_size = plaintext_len;
-
-  fprintf(stderr, "[decrypt] Final plaintext size: %d bytes\n", plaintext_len);
 
   EVP_CIPHER_CTX_free(ctx);
   return 0;
@@ -254,8 +243,6 @@ int encrypt_filename(const uint64_t id, const uint32_t seq,
   }
 
   ciphertext_len = len;
-
-  fprintf(stderr, "[encrypt] Encrypted: %d bytes\n", ciphertext_len);
 
   if (EVP_EncryptFinal_ex(ctx, encbuf + ciphertext_len, &len) != 1) {
     fprintf(stderr, "[encrypt] ERROR: EVP_EncryptFinal_ex failed\n");
