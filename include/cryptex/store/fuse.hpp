@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
@@ -27,7 +28,6 @@ private:
 public:
   const char *mountpoint;
   uint16_t uid;
-  uint16_t gid;
 
   Fuse(Store store, const char *mountpoint)
       : store(store), mountpoint(mountpoint) {}
@@ -51,6 +51,10 @@ public:
     spdlog::info("EVENT: getattr {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
 
     sqlite3_int64 node_id;
     int is_dir;
@@ -86,7 +90,6 @@ public:
       sqlite3_int64 chunks_length = sqlite3_column_int64(stmt, 2);
 
       stbuf->st_uid = self->uid;
-      stbuf->st_gid = self->gid;
       stbuf->st_size = size;
       stbuf->st_mtim = mtim;
       stbuf->st_ino = node_id;
@@ -123,6 +126,10 @@ public:
     spdlog::info("EVENT: readdir {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
 
     sqlite3_int64 node_id;
     int is_dir;
@@ -180,6 +187,10 @@ public:
     spdlog::info("EVENT: open {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
 
     sqlite3_int64 node_id;
     int is_dir;
@@ -314,12 +325,93 @@ public:
     return size_read;
   }
 
+  static int ctyptex_access(const char *path, int mask) {
+    spdlog::info("EVENT: access {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    return 0;
+  }
+
+  static int cryptex_create(const char *path, mode_t mode,
+                            struct fuse_file_info *fi) {
+    (void)fi;
+    spdlog::info("EVENT: create {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    char *copy_path = strdup(path);
+    int pointer = 0;
+    int path_len = strlen(copy_path);
+    for (int i = path_len; i > 0; i--) {
+      if (copy_path[i] == '/') {
+        pointer = i;
+        continue;
+      }
+    }
+
+    copy_path[pointer++] = '\0';
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), copy_path, &node_id,
+                           &is_dir)) != 0) {
+      return -ret;
+    }
+
+    const char *sql =
+        "INSERT INTO nodes (parent_id, name, is_dir, size) VALUES "
+        "(?1, ?2, 0, 0);";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+    sqlite3_bind_text(stmt, 2, copy_path + pointer, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+
+    if (rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+
+    sqlite3_finalize(stmt);
+
+    return 0;
+  }
+
   static inline const struct fuse_operations hello_oper = {
       .getattr = hello_getattr,
       .open = hello_open,
       .read = hello_read,
       .readdir = hello_readdir,
       .init = hello_init,
+      .access = ctyptex_access,
+      .create = cryptex_create,
   };
 
   inline int run_my_fs() {
@@ -329,7 +421,6 @@ public:
     int ret = 1;
 
     this->uid = getuid();
-    this->gid = getgid();
 
     fuse = fuse_new(&args, &hello_oper, sizeof(hello_oper), this);
     if (!fuse)
