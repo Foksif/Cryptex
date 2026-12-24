@@ -86,12 +86,17 @@ public:
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
       sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
-      struct timespec mtim{sqlite3_column_int64(stmt, 1)};
+      int64_t mtime_ms = sqlite3_column_int64(stmt, 1);
+      struct timespec mtim{};
+      mtim.tv_sec = static_cast<time_t>(mtime_ms / 1000LL);
+      mtim.tv_nsec = static_cast<long>((mtime_ms % 1000LL) * 1000000LL);
       sqlite3_int64 chunks_length = sqlite3_column_int64(stmt, 2);
 
       stbuf->st_uid = self->uid;
       stbuf->st_size = size;
       stbuf->st_mtim = mtim;
+      stbuf->st_ctim = mtim;
+      stbuf->st_atim = mtim;
       stbuf->st_ino = node_id;
       stbuf->st_blksize = 1024;
       stbuf->st_blocks = chunks_length / 6 * 2;
@@ -400,6 +405,66 @@ public:
     }
 
     sqlite3_finalize(stmt);
+
+    return 0;
+  }
+
+  static int cryptfs_utimens(const char *path, const struct timespec tv[2],
+                             struct fuse_file_info *fi) {
+    spdlog::info("EVENT: utimens {}", path);
+    (void)fi;
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    if (tv && tv[1].tv_nsec == UTIME_OMIT) {
+      return 0;
+    }
+
+    int64_t mtime_ms = 0;
+    if (!tv || tv[1].tv_nsec == UTIME_NOW) {
+      struct timespec now{};
+      if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        return -errno;
+      }
+      mtime_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
+                 static_cast<int64_t>(now.tv_nsec) / 1000000LL;
+    } else {
+      mtime_ms = static_cast<int64_t>(tv[1].tv_sec) * 1000LL +
+                 static_cast<int64_t>(tv[1].tv_nsec) / 1000000LL;
+    }
+
+    sqlite3 *db = self->store.getDB();
+    sqlite3_stmt *stmt = nullptr;
+    const char *sql = "UPDATE nodes SET mtime = ?1 WHERE id = ?2;";
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      spdlog::error("utimens prepare failed: {}", sqlite3_errmsg(db));
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, mtime_ms);
+    sqlite3_bind_int64(stmt, 2, node_id);
+
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+      spdlog::error("utimens step failed: {}", sqlite3_errmsg(db));
+      return -EIO;
+    }
 
     return 0;
   }
