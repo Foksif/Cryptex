@@ -8,6 +8,8 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <string.h>
+
 int encrypt_data(const struct EncryptInput *input,
                  struct EncryptOutput *output) {
 
@@ -223,5 +225,73 @@ err: {
 
   output->data_size = 0;
   fprintf(stderr, "[decrypt] FAILED\n");
+  return 1;
+}
+
+int encrypt_filename(const uint64_t id, const uint32_t seq,
+                     const unsigned char dek[32], char filename[16]) {
+  uint8_t buf[sizeof(id) + sizeof(seq)];
+  memcpy(buf, &id, sizeof(id));
+  memcpy(buf + sizeof(id), &seq, sizeof(seq));
+
+  unsigned char nonce[12];
+  memset(nonce, 0, sizeof(nonce));
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) {
+    fprintf(stderr, "[encrypt] ERROR: EVP_CIPHER_CTX_new failed\n");
+    goto err;
+  }
+
+  int len = 0;
+  int ciphertext_len = 0;
+
+  unsigned char encbuf[12];
+  if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), NULL, dek, nonce) != 1) {
+    fprintf(stderr, "[encrypt] ERROR: EVP_EncryptInit_ex failed\n");
+    goto err_ctx;
+  }
+
+  fprintf(stderr, "[encrypt] Cipher initialized\n");
+
+  if (EVP_EncryptUpdate(ctx, encbuf, &len, buf, (int)sizeof(buf)) != 1) {
+    fprintf(stderr, "[encrypt] ERROR: EVP_EncryptUpdate failed\n");
+    goto err_ctx;
+  }
+
+  ciphertext_len = len;
+
+  fprintf(stderr, "[encrypt] Encrypted: %d bytes\n", ciphertext_len);
+
+  if (EVP_EncryptFinal_ex(ctx, encbuf + ciphertext_len, &len) != 1) {
+    fprintf(stderr, "[encrypt] ERROR: EVP_EncryptFinal_ex failed\n");
+    goto err_ctx;
+  }
+
+  ciphertext_len += len;
+
+  EVP_CIPHER_CTX_free(ctx);
+
+  int written =
+      EVP_EncodeBlock((unsigned char *)filename, encbuf, sizeof(encbuf));
+  if (written < 0) {
+    fprintf(stderr, "[base64] ERROR: EVP_EncodeBlock failed\n");
+    goto err;
+  }
+  return 0;
+err_ctx:
+  EVP_CIPHER_CTX_free(ctx);
+
+err: {
+  unsigned long error_code;
+
+  while ((error_code = ERR_get_error()) != 0) {
+    char buffer[256];
+    ERR_error_string_n(error_code, buffer, sizeof(buffer));
+    fprintf(stderr, "[encrypt] OpenSSL: %s\n", buffer);
+  }
+}
+
+  fprintf(stderr, "[encrypt] FAILED\n");
   return 1;
 }

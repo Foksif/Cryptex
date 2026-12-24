@@ -1,5 +1,7 @@
 #pragma once
+
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +46,9 @@ int encrypt_data(const struct EncryptInput *input,
 
 int decrypt_data(const struct DecryptInput *input,
                  struct DecryptOutput *output);
+
+int encrypt_filename(const uint64_t id, const uint32_t seq,
+                     const unsigned char dek[32], char filename[16]);
 
 #ifdef __cplusplus
 }

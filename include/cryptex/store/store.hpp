@@ -149,18 +149,25 @@ public:
       return 1;
     }
 
-    const char *init_sql =
-        "PRAGMA temp_store = MEMORY;\n"
-        "PRAGMA foreign_keys = ON;\n"
-        "CREATE TABLE nodes (\n"
-        "  id         INTEGER PRIMARY KEY,\n"
-        "  parent_id  INTEGER REFERENCES nodes(id) ON DELETE CASCADE,\n"
-        "  name       TEXT    NOT NULL,\n"
-        "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1)),\n"
-        "  size       INTEGER NOT NULL DEFAULT 0,\n"
-        "  mtime      INTEGER NOT NULL DEFAULT 0,\n"
-        "  UNIQUE (parent_id, name)\n"
-        ");\n";
+    const char hello_world[] = "Hello World!\n";
+
+    char init_sql[1024];
+
+    snprintf(init_sql, sizeof(init_sql),
+             "PRAGMA temp_store = MEMORY;\n"
+             "PRAGMA foreign_keys = ON;\n"
+             "CREATE TABLE nodes (\n"
+             "  id         INTEGER PRIMARY KEY,\n"
+             "  parent_id  INTEGER REFERENCES nodes(id) ON DELETE CASCADE,\n"
+             "  name       TEXT    NOT NULL,\n"
+             "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1)),\n"
+             "  size       INTEGER NOT NULL DEFAULT 0,\n"
+             "  mtime      INTEGER NOT NULL DEFAULT (unixepoch()),\n"
+             "  UNIQUE (parent_id, name)\n"
+             ");\n"
+             "INSERT INTO nodes (id, parent_id, name, is_dir, size) VALUES "
+             "(1, NULL, '', 1, 0), (2, 1, 'hello_world', 0, %zu);",
+             sizeof(hello_world) - 1);
 
     if (sqlite3_exec(db, init_sql, NULL, NULL, &err) != SQLITE_OK) {
       spdlog::error("SQL error: {}", err ? err : "unknown");
@@ -219,9 +226,62 @@ public:
     close(dbfd);
     free(otr.encdata);
 
-    OPENSSL_cleanse(dek, sizeof(dek));
     sqlite3_free(raw_db);
     sqlite3_close(db);
+
+    if (mkdirat(filepath_fd, "chunks", 0755) == -1) {
+      spdlog::critical("Couldn't mkdir: {}",
+                       std::system_category().message(errno));
+      return 1;
+    }
+
+    const char chunks[] = "chunks/";
+    char filename[16 + sizeof(chunks)];
+    memcpy(filename, chunks, sizeof(chunks) - 1);
+    filename[sizeof(chunks) - 1 + 16] = '\0';
+    if (encrypt_filename(2, 0, dek, filename + sizeof(chunks) - 1) != 0) {
+      spdlog::critical("Couldn't encrypt filename");
+      return 1;
+    }
+
+    spdlog::info("Encoded hello world chunk filename: {}", filename);
+
+    int chunkfd =
+        openat(filepath_fd, filename, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (chunkfd == -1) {
+      spdlog::critical("Couldn't open hello_world chunk file: {}",
+                       std::system_category().message(errno));
+      return 1;
+    }
+
+    EncryptInput chunkin;
+    chunkin.data = (unsigned char *)hello_world;
+    chunkin.data_size = sizeof(hello_world) - 1;
+    chunkin.dek = dek;
+
+    EncryptOutput chunkout;
+    chunkout.encdata = (unsigned char *)malloc(sizeof(hello_world) - 1);
+    chunkout.encdata_capacity = sizeof(hello_world) - 1;
+
+    if (encrypt_data(&chunkin, &chunkout) == 1) {
+      spdlog::critical("Encrypt hello_world file error");
+      return 1;
+    }
+
+    iov[0].iov_base = chunkout.tag;
+    iov[0].iov_len = TAG_SIZE;
+    iov[1].iov_base = chunkout.nonce;
+    iov[1].iov_len = NONCE_SIZE;
+    iov[2].iov_base = chunkout.encdata;
+    iov[2].iov_len = chunkout.encdata_size;
+
+    if (writev_all(chunkfd, iov, sizeof(iov) / sizeof(iovec)) == -1) {
+      spdlog::critical("Error writing hello_world chunk file");
+      return 1;
+    }
+
+    close(chunkfd);
+    OPENSSL_cleanse(dek, sizeof(dek));
 
     return 0;
   }
