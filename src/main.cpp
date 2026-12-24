@@ -8,8 +8,11 @@
 #include "cryptex/store/fuse.hpp"
 #include "cryptex/store/store.hpp"
 
+static void des_handler(int sig) { (void)sig; }
+
 int main(int argc, const char *argv[]) {
   cryptex::Cli cli;
+  cryptex::Store store;
 
   auto parsed = cli.parse(argc, argv);
 
@@ -27,7 +30,6 @@ int main(int argc, const char *argv[]) {
                 << std::system_category().message(errno) << std::endl;
       return 1;
     }
-    cryptex::Store store;
 
     if (store.mount(dirfd, cmd->mountpoint ? cmd->mountpoint->c_str()
                                            : cmd->store_path.c_str()) == 1) {
@@ -35,7 +37,7 @@ int main(int argc, const char *argv[]) {
     };
 
     if (!cmd->foreground) {
-      if (daemon(0, 0) == -1) {
+      if (daemon(1, 0) == -1) {
         std::cout << "Couldn't daemonize: "
                   << std::system_category().message(errno) << std::endl;
         return 1;
@@ -53,7 +55,6 @@ int main(int argc, const char *argv[]) {
                 << std::system_category().message(errno) << std::endl;
       return 1;
     }
-    cryptex::Store store;
 
     if (store.initStore(dirfd) == 1) {
       return 1;

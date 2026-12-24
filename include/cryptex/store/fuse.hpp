@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +22,9 @@
 #include "cryptex/store/store.hpp"
 
 namespace cryptex {
+
+inline struct fuse *fuse;
+
 class Fuse {
 private:
   Store store;
@@ -406,10 +410,15 @@ public:
 
     sqlite3_finalize(stmt);
 
+    if (self->store.save_db_image() != 0) {
+      spdlog::error("Проблемы при сохранении бд");
+      return -EIO;
+    };
+
     return 0;
   }
 
-  static int cryptfs_utimens(const char *path, const struct timespec tv[2],
+  static int cryptex_utimens(const char *path, const struct timespec tv[2],
                              struct fuse_file_info *fi) {
     spdlog::info("EVENT: utimens {}", path);
     (void)fi;
@@ -469,20 +478,36 @@ public:
     return 0;
   }
 
+  static void ctyptex_fuse_destroy(void *private_data) {
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+    self->store.save_db_image();
+  }
+
   static inline const struct fuse_operations hello_oper = {
       .getattr = hello_getattr,
       .open = hello_open,
       .read = hello_read,
       .readdir = hello_readdir,
       .init = hello_init,
+      .destroy = ctyptex_fuse_destroy,
       .access = ctyptex_access,
       .create = cryptex_create,
+      .utimens = cryptex_utimens,
   };
 
+  static void signal_handler(int sig) {
+    (void)sig;
+
+    spdlog::info("Signal handler");
+    fuse_exit(fuse);
+  }
+
   inline int run_my_fs() {
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+
     char *argv[] = {(char *)"cryptex", nullptr};
     struct fuse_args args = FUSE_ARGS_INIT(1, argv);
-    struct fuse *fuse;
     int ret = 1;
 
     this->uid = getuid();

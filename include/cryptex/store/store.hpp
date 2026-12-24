@@ -14,6 +14,7 @@
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -490,6 +491,70 @@ public:
 
     this->db = db;
     memcpy(this->dek, dek, sizeof(this->dek));
+    return 0;
+  }
+
+  int save_db_image() {
+    sqlite3_int64 db_size = 0;
+    unsigned char *raw_db = sqlite3_serialize(db, "main", &db_size, 0);
+    if (!raw_db) {
+      sqlite3_close(db);
+      return 1;
+    }
+
+    EncryptInput drr;
+    drr.data = raw_db;
+    drr.data_size = db_size;
+    drr.dek = dek;
+
+    EncryptOutput otr;
+
+    otr.encdata = (unsigned char *)malloc(drr.data_size);
+    if (otr.encdata == 0) {
+      spdlog::critical("Ошибка выделения памяти");
+      return 1;
+    }
+
+    otr.encdata_capacity = drr.data_size;
+
+    if (encrypt_data(&drr, &otr) == 1) {
+      spdlog::critical("Encrypt db error");
+      return 1;
+    }
+
+    int temp_index_fd = openat(filepath_fd, "index.cryptex.temp",
+                               O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+    if (temp_index_fd == -1) {
+      spdlog::critical("Error creating index.cryptex file");
+      return 1;
+    }
+
+    iovec iov[3];
+    iov[0].iov_base = otr.tag;
+    iov[0].iov_len = TAG_SIZE;
+    iov[1].iov_base = otr.nonce;
+    iov[1].iov_len = NONCE_SIZE;
+    iov[2].iov_base = otr.encdata;
+    iov[2].iov_len = otr.encdata_size;
+
+    if (writev_all(temp_index_fd, iov, sizeof(iov) / sizeof(iovec)) == -1) {
+      spdlog::critical("Error writing index.cryptex file");
+      return 1;
+    }
+
+    close(temp_index_fd);
+    free(otr.encdata);
+
+    sqlite3_free(raw_db);
+    sqlite3_close(db);
+
+    if (renameat(filepath_fd, "index.cryptex.temp", filepath_fd,
+                 "index.cryptex") == -1) {
+      spdlog::critical("Error renaming index");
+      return 1;
+    };
+
     return 0;
   }
 
