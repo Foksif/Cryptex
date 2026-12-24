@@ -278,6 +278,12 @@ int encrypt_filename(const uint64_t id, const uint32_t seq,
     fprintf(stderr, "[base64] ERROR: EVP_EncodeBlock failed\n");
     goto err;
   }
+
+  for (int i = 0; i < 16; ++i) {
+    if (filename[i] == '/') {
+      filename[i] = '_';
+    }
+  }
   return 0;
 err_ctx:
   EVP_CIPHER_CTX_free(ctx);

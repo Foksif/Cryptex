@@ -1,3 +1,6 @@
+#include <cerrno>
+#include <ctime>
+#include <spdlog/spdlog.h>
 #include <sqlite3.h>
 #define FUSE_USE_VERSION 31
 
@@ -24,10 +27,13 @@ public:
 
   static void *hello_init(struct fuse_conn_info *conn,
                           struct fuse_config *cfg) {
-    cfg->kernel_cache = 1;
+    cfg->kernel_cache = 0;
+    cfg->entry_timeout = 0;
+    cfg->attr_timeout = 0;
+    cfg->negative_timeout = 0;
 
-    fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
-    fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
+    // fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
+    // fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
 
     return fuse_get_context()->private_data;
   }
@@ -36,19 +42,69 @@ public:
                            struct fuse_file_info *fi) {
     (void)fi;
     int res = 0;
+    *stbuf = {};
 
-    memset(stbuf, 0, sizeof(struct stat));
-    if (strcmp(path, "/") == 0) {
-      stbuf->st_mode = S_IFDIR | 0755;
-      stbuf->st_nlink = 2;
-    } else if (strcmp(path + 1, "hello") == 0) {
-      stbuf->st_mode = S_IFREG | 0444;
-      stbuf->st_nlink = 1;
-      stbuf->st_size = strlen("cryptex");
-    } else
-      res = -ENOENT;
+    spdlog::info("EVENT: getattr {}", path);
 
-    return res;
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      if (ret == EIO)
+        spdlog::error("Error while resolving path");
+      else
+        spdlog::error("Resolving path: {}",
+                      std::system_category().message(ret));
+      return -ret;
+    }
+
+    const char *sql = "SELECT size, mtime FROM nodes "
+                      "WHERE id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
+      struct timespec mtim{sqlite3_column_int64(stmt, 1)};
+
+      if (is_dir) {
+        stbuf->st_mode = S_IFDIR | 0755;
+        stbuf->st_nlink = 2;
+        stbuf->st_size = 0;
+        stbuf->st_mtim = mtim;
+        stbuf->st_ino = node_id;
+      } else {
+        stbuf->st_mode = S_IFREG | 0444;
+        stbuf->st_nlink = 1;
+        stbuf->st_size = size;
+        stbuf->st_mtim = mtim;
+        stbuf->st_ino = node_id;
+      }
+
+    } else if (rc == SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file stat");
+      return -EIO;
+    } else {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file stat");
+      return -EIO;
+    }
+
+    return 0;
   }
 
   static int hello_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
@@ -57,23 +113,31 @@ public:
     (void)offset;
     (void)fi;
     (void)flags;
+    spdlog::info("EVENT: readdir {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
 
     sqlite3_int64 node_id;
+    int is_dir;
 
-    if (resolvePath(self->store.getDB(), path, &node_id) == 1) {
-      return 1;
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
     }
 
-    const char *sql = "SELECT name, is_dir FROM nodes "
+    if (!is_dir) {
+      return -ENOTDIR;
+    }
+
+    const char *sql = "SELECT name FROM nodes "
                       "WHERE parent_id = ?1;";
 
     sqlite3_stmt *stmt = nullptr;
 
     if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
         SQLITE_OK) {
-      return 1;
+      return -EIO;
     }
 
     sqlite3_bind_int64(stmt, 1, node_id);
@@ -86,7 +150,6 @@ public:
 
       if (rc == SQLITE_ROW) {
         const unsigned char *name = sqlite3_column_text(stmt, 0);
-        int is_dir = sqlite3_column_int(stmt, 1);
 
         if (filler(buf, (const char *)name, NULL, 0, FUSE_FILL_DIR_DEFAULTS) !=
             0) {
@@ -99,7 +162,7 @@ public:
         break;
       } else {
         sqlite3_finalize(stmt);
-        return 1;
+        return -EIO;
       }
     }
 
@@ -107,6 +170,8 @@ public:
   }
 
   static int hello_open(const char *path, struct fuse_file_info *fi) {
+    spdlog::info("EVENT: open {}", path);
+
     if (strcmp(path + 1, "hello") != 0)
       return -ENOENT;
 
@@ -120,6 +185,8 @@ public:
                         struct fuse_file_info *fi) {
     size_t len;
     (void)fi;
+    spdlog::info("EVENT: read {}", path);
+
     if (strcmp(path + 1, "hello") != 0)
       return -ENOENT;
 
@@ -142,19 +209,9 @@ public:
       .init = hello_init,
   };
 
-  static void show_help(const char *progname) {
-    printf("usage: %s [options] <mountpoint>\n\n", progname);
-    printf("File-system specific options:\n"
-           "    --name=<s>          Name of the \"hello\" file\n"
-           "                        (default: \"hello\")\n"
-           "    --contents=<s>      Contents \"hello\" file\n"
-           "                        (default \"Hello, World!\\n\")\n"
-           "\n");
-  }
-
   inline int run_my_fs() {
-    char *argv[] = {const_cast<char *>("cryptex"), nullptr};
-    struct fuse_args args = FUSE_ARGS_INIT(1, argv);
+    char *argv[] = {(char *)"cryptex", (char *)"-d", nullptr};
+    struct fuse_args args = FUSE_ARGS_INIT(2, argv);
     struct fuse *fuse;
     int ret = 1;
 
@@ -177,12 +234,15 @@ public:
   }
 
 private:
-  static int resolvePath(sqlite3 *db, const char *path,
-                         sqlite3_int64 *node_id) {
-    if (db == nullptr || path == nullptr || node_id == nullptr)
-      return 1;
+  static int resolvePath(sqlite3 *db, const char *path, sqlite3_int64 *node_id,
+                         int *is_dir) {
+    if (db == nullptr || path == nullptr || node_id == nullptr) {
+      spdlog::error("null");
+      return EIO;
+    }
 
     sqlite3_int64 current_id = 1;
+    int current_isdir = 0;
 
     std::string copy(path);
     char *saveptr = nullptr;
@@ -196,7 +256,8 @@ private:
       sqlite3_stmt *stmt = nullptr;
 
       if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return 1;
+        spdlog::error("Not ok");
+        return EIO;
       }
 
       sqlite3_bind_int64(stmt, 1, current_id);
@@ -206,25 +267,27 @@ private:
 
       if (rc == SQLITE_ROW) {
         current_id = sqlite3_column_int64(stmt, 0);
-        int is_dir = sqlite3_column_int(stmt, 1);
+        current_isdir = sqlite3_column_int(stmt, 1);
 
-        if (saveptr != nullptr && *saveptr != '\0' && !is_dir) {
+        if (saveptr != nullptr && *saveptr != '\0' && !current_isdir) {
           sqlite3_finalize(stmt);
-          return 1;
+          return ENOTDIR;
         }
 
       } else if (rc == SQLITE_DONE) {
         sqlite3_finalize(stmt);
-        return 1;
+        return ENOENT;
       } else {
         sqlite3_finalize(stmt);
-        return 1;
+        spdlog::error("Not ok 2");
+        return EIO;
       }
 
       sqlite3_finalize(stmt);
     }
 
     *node_id = current_id;
+    *is_dir = current_isdir;
     return 0;
   }
 };
