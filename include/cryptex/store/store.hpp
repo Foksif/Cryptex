@@ -29,10 +29,16 @@
 namespace cryptex {
 
 class Store {
-public:
+private:
   sqlite3 *db;
   unsigned char dek[32];
 
+public:
+  sqlite3 *getDB() const { return db; }
+
+  const unsigned char *getDEK() const { return dek; }
+
+public:
   int initStore(int filepath_fd) {
     std::uint32_t t_cost = 3;
     std::uint32_t m_cost = 64 * 1024;

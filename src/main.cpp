@@ -42,7 +42,9 @@ int main(int argc, const char *argv[]) {
       }
     }
 
-    run_my_fs(cmd->mountpoint->c_str());
+    cryptex::Fuse fuse(store, cmd->mountpoint->c_str());
+    fuse.run_my_fs();
+
   } else if (auto *init = std::get_if<cryptex::InitCommand>(&action)) {
     std::filesystem::create_directories(init->store_path);
     int dirfd = open(init->store_path.c_str(), O_RDONLY | O_DIRECTORY | O_PATH);

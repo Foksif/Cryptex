@@ -1,3 +1,4 @@
+#include <sqlite3.h>
 #define FUSE_USE_VERSION 31
 
 #include <assert.h>
@@ -8,116 +9,223 @@
 #include <stdio.h>
 #include <string.h>
 
-static void *hello_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
-  cfg->kernel_cache = 1;
+#include "cryptex/store/store.hpp"
 
-  fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
-  fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
+namespace cryptex {
+class Fuse {
+private:
+  Store store;
 
-  return NULL;
-}
+public:
+  const char *mountpoint;
 
-static int hello_getattr(const char *path, struct stat *stbuf,
-                         struct fuse_file_info *fi) {
-  (void)fi;
-  int res = 0;
+  Fuse(Store store, const char *mountpoint)
+      : store(store), mountpoint(mountpoint) {}
 
-  memset(stbuf, 0, sizeof(struct stat));
-  if (strcmp(path, "/") == 0) {
-    stbuf->st_mode = S_IFDIR | 0755;
-    stbuf->st_nlink = 2;
-  } else if (strcmp(path + 1, "hello") == 0) {
-    stbuf->st_mode = S_IFREG | 0444;
-    stbuf->st_nlink = 1;
-    stbuf->st_size = strlen("cryptex");
-  } else
-    res = -ENOENT;
+  static void *hello_init(struct fuse_conn_info *conn,
+                          struct fuse_config *cfg) {
+    cfg->kernel_cache = 1;
 
-  return res;
-}
+    fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
+    fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
 
-static int hello_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
-                         off_t offset, struct fuse_file_info *fi,
-                         enum fuse_readdir_flags flags) {
-  (void)offset;
-  (void)fi;
-  (void)flags;
+    return fuse_get_context()->private_data;
+  }
 
-  if (strcmp(path, "/") != 0)
-    return -ENOENT;
+  static int hello_getattr(const char *path, struct stat *stbuf,
+                           struct fuse_file_info *fi) {
+    (void)fi;
+    int res = 0;
 
-  filler(buf, ".", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
-  filler(buf, "..", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
-  filler(buf, "hello", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+    memset(stbuf, 0, sizeof(struct stat));
+    if (strcmp(path, "/") == 0) {
+      stbuf->st_mode = S_IFDIR | 0755;
+      stbuf->st_nlink = 2;
+    } else if (strcmp(path + 1, "hello") == 0) {
+      stbuf->st_mode = S_IFREG | 0444;
+      stbuf->st_nlink = 1;
+      stbuf->st_size = strlen("cryptex");
+    } else
+      res = -ENOENT;
 
-  return 0;
-}
+    return res;
+  }
 
-static int hello_open(const char *path, struct fuse_file_info *fi) {
-  if (strcmp(path + 1, "hello") != 0)
-    return -ENOENT;
+  static int hello_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
+                           off_t offset, struct fuse_file_info *fi,
+                           enum fuse_readdir_flags flags) {
+    (void)offset;
+    (void)fi;
+    (void)flags;
 
-  if ((fi->flags & O_ACCMODE) != O_RDONLY)
-    return -EACCES;
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
 
-  return 0;
-}
+    sqlite3_int64 node_id;
 
-static int hello_read(const char *path, char *buf, size_t size, off_t offset,
-                      struct fuse_file_info *fi) {
-  size_t len;
-  (void)fi;
-  if (strcmp(path + 1, "hello") != 0)
-    return -ENOENT;
+    if (resolvePath(self->store.getDB(), path, &node_id) == 1) {
+      return 1;
+    }
 
-  len = strlen("cryptex");
-  if (offset < len) {
-    if (offset + size > len)
-      size = len - offset;
-    memcpy(buf, &"cryptex" + offset, size);
-  } else
-    size = 0;
+    const char *sql = "SELECT name, is_dir FROM nodes "
+                      "WHERE parent_id = ?1;";
 
-  return size;
-}
+    sqlite3_stmt *stmt = nullptr;
 
-static const struct fuse_operations hello_oper = {
-    .getattr = hello_getattr,
-    .open = hello_open,
-    .read = hello_read,
-    .readdir = hello_readdir,
-    .init = hello_init,
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return 1;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+
+    filler(buf, ".", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+    filler(buf, "..", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+
+    while (1) {
+      int rc = sqlite3_step(stmt);
+
+      if (rc == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(stmt, 0);
+        int is_dir = sqlite3_column_int(stmt, 1);
+
+        if (filler(buf, (const char *)name, NULL, 0, FUSE_FILL_DIR_DEFAULTS) !=
+            0) {
+          sqlite3_finalize(stmt);
+          break;
+        }
+
+      } else if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        break;
+      } else {
+        sqlite3_finalize(stmt);
+        return 1;
+      }
+    }
+
+    return 0;
+  }
+
+  static int hello_open(const char *path, struct fuse_file_info *fi) {
+    if (strcmp(path + 1, "hello") != 0)
+      return -ENOENT;
+
+    if ((fi->flags & O_ACCMODE) != O_RDONLY)
+      return -EACCES;
+
+    return 0;
+  }
+
+  static int hello_read(const char *path, char *buf, size_t size, off_t offset,
+                        struct fuse_file_info *fi) {
+    size_t len;
+    (void)fi;
+    if (strcmp(path + 1, "hello") != 0)
+      return -ENOENT;
+
+    len = strlen("cryptex");
+    if (offset < len) {
+      if (offset + size > len)
+        size = len - offset;
+      memcpy(buf, &"cryptex" + offset, size);
+    } else
+      size = 0;
+
+    return size;
+  }
+
+  static inline const struct fuse_operations hello_oper = {
+      .getattr = hello_getattr,
+      .open = hello_open,
+      .read = hello_read,
+      .readdir = hello_readdir,
+      .init = hello_init,
+  };
+
+  static void show_help(const char *progname) {
+    printf("usage: %s [options] <mountpoint>\n\n", progname);
+    printf("File-system specific options:\n"
+           "    --name=<s>          Name of the \"hello\" file\n"
+           "                        (default: \"hello\")\n"
+           "    --contents=<s>      Contents \"hello\" file\n"
+           "                        (default \"Hello, World!\\n\")\n"
+           "\n");
+  }
+
+  inline int run_my_fs() {
+    char *argv[] = {const_cast<char *>("cryptex"), nullptr};
+    struct fuse_args args = FUSE_ARGS_INIT(1, argv);
+    struct fuse *fuse;
+    int ret = 1;
+
+    fuse = fuse_new(&args, &hello_oper, sizeof(hello_oper), this);
+    if (!fuse)
+      goto out_args;
+
+    if (fuse_mount(fuse, mountpoint) != 0)
+      goto out_destroy;
+
+    ret = fuse_loop(fuse);
+
+    fuse_unmount(fuse);
+
+  out_destroy:
+    fuse_destroy(fuse);
+  out_args:
+    fuse_opt_free_args(&args);
+    return ret;
+  }
+
+private:
+  static int resolvePath(sqlite3 *db, const char *path,
+                         sqlite3_int64 *node_id) {
+    if (db == nullptr || path == nullptr || node_id == nullptr)
+      return 1;
+
+    sqlite3_int64 current_id = 1;
+
+    std::string copy(path);
+    char *saveptr = nullptr;
+
+    for (char *part = strtok_r(copy.data(), "/", &saveptr); part != nullptr;
+         part = strtok_r(nullptr, "/", &saveptr)) {
+
+      const char *sql = "SELECT id, is_dir FROM nodes "
+                        "WHERE parent_id = ?1 AND name = ?2;";
+
+      sqlite3_stmt *stmt = nullptr;
+
+      if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return 1;
+      }
+
+      sqlite3_bind_int64(stmt, 1, current_id);
+      sqlite3_bind_text(stmt, 2, part, -1, SQLITE_TRANSIENT);
+
+      int rc = sqlite3_step(stmt);
+
+      if (rc == SQLITE_ROW) {
+        current_id = sqlite3_column_int64(stmt, 0);
+        int is_dir = sqlite3_column_int(stmt, 1);
+
+        if (saveptr != nullptr && *saveptr != '\0' && !is_dir) {
+          sqlite3_finalize(stmt);
+          return 1;
+        }
+
+      } else if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return 1;
+      } else {
+        sqlite3_finalize(stmt);
+        return 1;
+      }
+
+      sqlite3_finalize(stmt);
+    }
+
+    *node_id = current_id;
+    return 0;
+  }
 };
-
-static void show_help(const char *progname) {
-  printf("usage: %s [options] <mountpoint>\n\n", progname);
-  printf("File-system specific options:\n"
-         "    --name=<s>          Name of the \"hello\" file\n"
-         "                        (default: \"hello\")\n"
-         "    --contents=<s>      Contents \"hello\" file\n"
-         "                        (default \"Hello, World!\\n\")\n"
-         "\n");
-}
-
-inline int run_my_fs(const char *mountpoint) {
-  char *argv[] = {const_cast<char *>("cryptex"), nullptr};
-  struct fuse_args args = FUSE_ARGS_INIT(1, argv);
-  struct fuse *fuse;
-  int ret = 1;
-
-  fuse = fuse_new(&args, &hello_oper, sizeof(hello_oper), NULL);
-  if (!fuse)
-    goto out_args;
-
-  if (fuse_mount(fuse, mountpoint) != 0)
-    goto out_destroy;
-
-  ret = fuse_loop(fuse);
-
-  fuse_unmount(fuse);
-out_destroy:
-  fuse_destroy(fuse);
-out_args:
-  fuse_opt_free_args(&args);
-  return ret;
-}
+} // namespace cryptex
