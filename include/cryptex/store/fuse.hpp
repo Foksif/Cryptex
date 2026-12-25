@@ -39,9 +39,9 @@ public:
   static void *hello_init(struct fuse_conn_info *conn,
                           struct fuse_config *cfg) {
     cfg->kernel_cache = 1;
-
-    // fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
-    // fuse_unset_feature_flag(conn, FUSE_CAP_ASYNC_READ);
+    cfg->attr_timeout = 1e9;
+    cfg->entry_timeout = 1e9;
+    cfg->negative_timeout = 1e9;
 
     return fuse_get_context()->private_data;
   }
@@ -334,6 +334,43 @@ public:
     return size_read;
   }
 
+  static int ctyptex_symlink(const char *target, const char *linkpath) {
+    spdlog::info("EVENT: symlink {} -> {}", linkpath, target);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    const char *last_slash = linkpath;
+    for (const char *i = linkpath; *i != '\0'; i++) {
+      if (*i == '/') {
+        last_slash = i;
+      }
+    }
+
+    char *path = (char *)malloc(last_slash - target);
+    memcpy(path, target, last_slash - target);
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      free(path);
+      return -ret;
+    }
+    free(path);
+
+    if (!is_dir) {
+      return -ENOTDIR;
+    }
+    // Стало лень
+  }
+  static int ctyptex_readlink(const char *path, char *buf, size_t size) {}
+
   static int ctyptex_access(const char *path, int mask) {
     spdlog::info("EVENT: access {}", path);
 
@@ -566,7 +603,7 @@ private:
         current_id = sqlite3_column_int64(stmt, 0);
         current_isdir = sqlite3_column_int(stmt, 1);
 
-        if (saveptr != nullptr && *saveptr != '\0' && !current_isdir) {
+        if (saveptr != nullptr && *saveptr != '\0' && current_isdir != 1) {
           sqlite3_finalize(stmt);
           return ENOTDIR;
         }
