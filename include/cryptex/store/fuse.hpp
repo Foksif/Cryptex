@@ -123,6 +123,8 @@ public:
       return -EIO;
     }
 
+    sqlite3_finalize(stmt);
+
     return 0;
   }
 
@@ -369,7 +371,7 @@ public:
     }
     // Стало лень
   }
-  static int ctyptex_readlink(const char *path, char *buf, size_t size) {}
+  // static int ctyptex_readlink(const char *path, char *buf, size_t size) {}
 
   static int ctyptex_access(const char *path, int mask) {
     spdlog::info("EVENT: access {}", path);
@@ -409,7 +411,7 @@ public:
     for (int i = path_len; i > 0; i--) {
       if (copy_path[i] == '/') {
         pointer = i;
-        continue;
+        break;
       }
     }
 
@@ -421,7 +423,13 @@ public:
     int ret;
     if ((ret = resolvePath(self->store.getDB(), copy_path, &node_id,
                            &is_dir)) != 0) {
+      free(copy_path);
       return -ret;
+    }
+
+    if (!is_dir) {
+      free(copy_path);
+      return -ENOTDIR;
     }
 
     const char *sql =
@@ -432,11 +440,13 @@ public:
 
     if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
         SQLITE_OK) {
+      free(copy_path);
       return -EIO;
     }
 
     sqlite3_bind_int64(stmt, 1, node_id);
     sqlite3_bind_text(stmt, 2, copy_path + pointer, -1, SQLITE_TRANSIENT);
+    free(copy_path);
 
     int rc = sqlite3_step(stmt);
 

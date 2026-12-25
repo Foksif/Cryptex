@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cryptex/crypto/keys.h"
 #include <argon2.h>
 #include <cstdio>
 #include <cstdlib>
@@ -44,123 +45,12 @@ public:
 
 public:
   int initStore(int filepath_fd) {
-    std::uint32_t t_cost = 3;
-    std::uint32_t m_cost = 64 * 1024;
-    std::uint32_t parallelism = 1;
-
-    unsigned char dek[32];
-    unsigned char kek[32];
-    unsigned char salt[16];
-
-    if (RAND_priv_bytes(dek, 32) != 1) {
-      spdlog::critical("Не удалось сгенерировать DEK");
-      return 1;
-    }
-
-    if (RAND_bytes(salt, 16) != 1) {
-      spdlog::critical("Не удалось сгенерировать соль");
-      return 1;
-    }
-
-    {
-      std::string pass = readPassword();
-
-      int rc =
-          argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(),
-                            pass.size(), salt, sizeof(salt), kek, sizeof(kek));
-      if (rc != ARGON2_OK) {
-        spdlog::critical("Не удалось сгенерировать KEK");
-        return 1;
-      }
-
-      OPENSSL_cleanse(pass.data(), pass.size());
-    }
-
-    using CipherContext =
-        std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
-
-    CipherContext ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-
-    if (!ctx) {
-      spdlog::critical("EVP_CIPHER_CTX_new failed");
-      return 1;
-    }
-
-    unsigned char nonce[NONCE_SIZE];
-    memset(nonce, 0, sizeof(nonce));
-
-    if (EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, kek,
-                           nonce) != 1) {
-      spdlog::critical("EncryptInit failed");
-      return 1;
-    }
-
-    unsigned char encrypted_dek[32];
-    unsigned char tag[16];
-
-    int len = 0;
-    int ciphertext_len = 0;
-
-    if (EVP_EncryptUpdate(ctx.get(), encrypted_dek, &len, dek, sizeof(dek)) !=
-        1) {
-      spdlog::critical("EncryptUpdate failed");
-      return 1;
-    }
-
-    ciphertext_len += len;
-
-    if (EVP_EncryptFinal_ex(ctx.get(), encrypted_dek + ciphertext_len, &len) !=
-        1) {
-      spdlog::critical("EncryptFinal failed");
-      return 1;
-    }
-
-    ciphertext_len += len;
-
-    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, sizeof(tag),
-                            tag) != 1) {
-      spdlog::critical("GET_TAG failed");
-      return 1;
-    }
-
-    OPENSSL_cleanse(kek, sizeof(kek));
-
-    nlohmann::json j;
-
-    j["type"] = "argon2id";
-    j["t_cost"] = t_cost;
-    j["m_cost"] = m_cost;
-    j["parallelism"] = parallelism;
-    j["salt"] = toBase64(salt, sizeof(salt));
-    j["edek"] = toBase64(encrypted_dek, sizeof(encrypted_dek));
-    j["tag"] = toBase64(tag, sizeof(tag));
-
-    std::string payload = j.dump();
-
-    int fd = openat(filepath_fd, ".cryptex", O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd == -1) {
-      spdlog::critical("Error creating .cryptex file");
-      return 1;
-    }
-
-    if (write_all(fd, payload.data(), payload.size()) == -1) {
-      spdlog::critical("Write error");
-      return 1;
-    }
-
-    close(fd);
-
-    sqlite3 *db = NULL;
-    char *err = NULL;
-
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-      if (db)
-        sqlite3_close(db);
-      return 1;
-    }
-
-    const char hello_world[14] = "Hello World!\n"; // size 13
-
+    const std::uint32_t t_cost = 3;
+    const std::uint32_t m_cost = 64 * 1024;
+    const std::uint32_t parallelism = 1;
+    const char hello_world[] = "Hello World!\n"; // size 13
+    const size_t hello_len = sizeof(hello_world) - 1;
+    const size_t prefix_len = sizeof("chunks/") - 1;
     const char *init_sql =
         "PRAGMA temp_store = MEMORY;\n"
         "PRAGMA foreign_keys = ON;\n"
@@ -187,48 +77,100 @@ public:
      * 2 = symlink
      */
 
+    int ret = 1;
+    int fd = -1, dbfd = -1, chunkfd = -1;
+    bool made_header = false, made_index = false;
+    bool made_dir = false, made_chunk = false;
+
+    sqlite3 *db = NULL;
+    char *err = NULL;
+    unsigned char *raw_db = NULL;
+    sqlite3_int64 db_size = 0;
+    EncryptInput drr{}, chunkin{};
+    EncryptOutput otr{}, chunkout{};
+    iovec iov[3];
+
+    KdfParams params = {t_cost, m_cost, parallelism, {0}};
+    WrappedDek wrapped{};
+
+    char filename[16 + sizeof("chunks/")] = "chunks/";
+
+    nlohmann::json j;
+    std::string payload;
+
+    {
+      std::string pass = readPassword();
+      int rc = keys_create(pass.data(), pass.size(), &params, dek, &wrapped);
+      OPENSSL_cleanse(pass.data(), pass.size());
+
+      if (rc != 0) {
+        spdlog::critical("Не удалось создать ключи");
+        goto out;
+      }
+    }
+
+    j["type"] = "argon2id";
+    j["t_cost"] = t_cost;
+    j["m_cost"] = m_cost;
+    j["parallelism"] = parallelism;
+    j["salt"] = toBase64(params.salt, SALT_SIZE);
+    j["edek"] = toBase64(wrapped.edek, DEK_SIZE);
+    j["nonce"] = toBase64(wrapped.nonce, NONCE_SIZE);
+    j["tag"] = toBase64(wrapped.tag, TAG_SIZE);
+    payload = j.dump();
+
+    fd = openat(filepath_fd, ".cryptex", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd == -1) {
+      spdlog::critical("Error creating .cryptex file");
+      goto out;
+    }
+    made_header = true;
+
+    if (write_all(fd, payload.data(), payload.size()) == -1) {
+      spdlog::critical("Write error");
+      goto out;
+    }
+
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+      spdlog::critical("Cannot open database");
+      goto out;
+    }
+
     if (sqlite3_exec(db, init_sql, NULL, NULL, &err) != SQLITE_OK) {
       spdlog::error("SQL error: {}", err ? err : "unknown");
-      sqlite3_free(err);
-      sqlite3_close(db);
-      return 1;
+      goto out;
     }
 
-    sqlite3_int64 db_size = 0;
-    unsigned char *raw_db = sqlite3_serialize(db, "main", &db_size, 0);
+    raw_db = sqlite3_serialize(db, "main", &db_size, 0);
     if (!raw_db) {
-      sqlite3_close(db);
-      return 1;
+      spdlog::critical("Cannot serialize database");
+      goto out;
     }
 
-    EncryptInput drr;
+    drr.dek = dek;
     drr.data = raw_db;
     drr.data_size = db_size;
-    drr.dek = dek;
 
-    EncryptOutput otr;
-
-    otr.encdata = (unsigned char *)malloc(drr.data_size);
-    if (otr.encdata == 0) {
+    otr.encdata = (unsigned char *)malloc(db_size);
+    if (!otr.encdata) {
       spdlog::critical("Ошибка выделения памяти");
-      return 1;
+      goto out;
     }
+    otr.encdata_capacity = db_size;
 
-    otr.encdata_capacity = drr.data_size;
-
-    if (encrypt_data(&drr, &otr) == 1) {
+    if (encrypt_data(&drr, &otr) != 0) {
       spdlog::critical("Encrypt db error");
-      return 1;
+      goto out;
     }
 
-    int dbfd =
+    dbfd =
         openat(filepath_fd, "index.cryptex", O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (dbfd == -1) {
       spdlog::critical("Error creating index.cryptex file");
-      return 1;
+      goto out;
     }
+    made_index = true;
 
-    iovec iov[3];
     iov[0].iov_base = otr.tag;
     iov[0].iov_len = TAG_SIZE;
     iov[1].iov_base = otr.nonce;
@@ -236,54 +178,45 @@ public:
     iov[2].iov_base = otr.encdata;
     iov[2].iov_len = otr.encdata_size;
 
-    if (writev_all(dbfd, iov, sizeof(iov) / sizeof(iovec)) == -1) {
+    if (writev_all(dbfd, iov, 3) == -1) {
       spdlog::critical("Error writing index.cryptex file");
-      return 1;
+      goto out;
     }
-
-    close(dbfd);
-    free(otr.encdata);
-
-    sqlite3_free(raw_db);
-    sqlite3_close(db);
 
     if (mkdirat(filepath_fd, "chunks", 0755) == -1) {
       spdlog::critical("Couldn't mkdir: {}",
                        std::system_category().message(errno));
-      return 1;
+      goto out;
     }
+    made_dir = true;
 
-    const char chunks[] = "chunks/";
-    char filename[16 + sizeof(chunks)];
-    memcpy(filename, chunks, sizeof(chunks) - 1);
-    filename[sizeof(chunks) - 1 + 16] = '\0';
-    if (encrypt_filename(2, 0, dek, filename + sizeof(chunks) - 1) != 0) {
+    if (encrypt_filename(2, 0, dek, filename + prefix_len) != 0) {
       spdlog::critical("Couldn't encrypt filename");
-      return 1;
+      goto out;
     }
 
-    spdlog::info("Encoded hello world chunk filename: {}", filename);
-
-    int chunkfd =
-        openat(filepath_fd, filename, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    chunkfd = openat(filepath_fd, filename, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (chunkfd == -1) {
       spdlog::critical("Couldn't open hello_world chunk file: {}",
                        std::system_category().message(errno));
-      return 1;
+      goto out;
     }
+    made_chunk = true;
 
-    EncryptInput chunkin;
-    chunkin.data = (unsigned char *)hello_world;
-    chunkin.data_size = sizeof(hello_world) - 1;
     chunkin.dek = dek;
+    chunkin.data = (const unsigned char *)hello_world;
+    chunkin.data_size = hello_len;
 
-    EncryptOutput chunkout;
-    chunkout.encdata = (unsigned char *)malloc(sizeof(hello_world) - 1);
-    chunkout.encdata_capacity = sizeof(hello_world) - 1;
+    chunkout.encdata = (unsigned char *)malloc(hello_len);
+    if (!chunkout.encdata) {
+      spdlog::critical("Ошибка выделения памяти");
+      goto out;
+    }
+    chunkout.encdata_capacity = hello_len;
 
-    if (encrypt_data(&chunkin, &chunkout) == 1) {
+    if (encrypt_data(&chunkin, &chunkout) != 0) {
       spdlog::critical("Encrypt hello_world file error");
-      return 1;
+      goto out;
     }
 
     iov[0].iov_base = chunkout.tag;
@@ -293,15 +226,40 @@ public:
     iov[2].iov_base = chunkout.encdata;
     iov[2].iov_len = chunkout.encdata_size;
 
-    if (writev_all(chunkfd, iov, sizeof(iov) / sizeof(iovec)) == -1) {
+    if (writev_all(chunkfd, iov, 3) == -1) {
       spdlog::critical("Error writing hello_world chunk file");
-      return 1;
+      goto out;
     }
 
-    close(chunkfd);
+    ret = 0;
+
+  out:
+    if (fd != -1)
+      close(fd);
+    if (dbfd != -1)
+      close(dbfd);
+    if (chunkfd != -1)
+      close(chunkfd);
+
+    if (ret != 0) {
+      if (made_chunk)
+        unlinkat(filepath_fd, filename, 0);
+      if (made_dir)
+        unlinkat(filepath_fd, "chunks", AT_REMOVEDIR);
+      if (made_index)
+        unlinkat(filepath_fd, "index.cryptex", 0);
+      if (made_header)
+        unlinkat(filepath_fd, ".cryptex", 0);
+    }
+
+    free(otr.encdata);
+    free(chunkout.encdata);
+    sqlite3_free(raw_db);
+    sqlite3_free(err);
+    sqlite3_close(db);
     OPENSSL_cleanse(dek, sizeof(dek));
 
-    return 0;
+    return ret;
   }
 
   int mount(int dirfd, const char *mountpath) {
@@ -315,6 +273,7 @@ public:
     struct stat sizebuf;
 
     if (fstat(fdfd, &sizebuf) == -1) {
+      close(fdfd);
       spdlog::critical("stat error");
       return 1;
     };
@@ -341,6 +300,7 @@ public:
 
     try {
       json = nlohmann::json::parse(data, data + data_size);
+      close(fdfd);
     } catch (const nlohmann::json::parse_error &e) {
       spdlog::critical("Invalid JSON: {}", e.what());
       munmap(mapping, data_size);
@@ -349,76 +309,63 @@ public:
     }
     munmap(mapping, data_size);
 
+    KdfParams params{};
+    WrappedDek wrapped{};
+
+    params.t_cost = json["t_cost"].get<std::uint32_t>();
+    params.m_cost = json["m_cost"].get<std::uint32_t>();
+    params.parallelism = json["parallelism"].get<std::uint32_t>();
+
     std::string esalt = json["salt"].get<std::string>();
+    std::string eedek = json["edek"].get<std::string>();
+    std::string enonce = json["nonce"].get<std::string>();
+    std::string etag = json["tag"].get<std::string>();
 
-    unsigned char *bsalt = NULL;
-    size_t bsalt_size = 0;
+    unsigned char *bsalt = NULL, *bedek = NULL, *bnonce = NULL, *btag = NULL;
+    size_t salt_len = 0, edek_len = 0, nonce_len = 0, tag_len = 0;
 
-    if (base64_decode(esalt.c_str(), esalt.size(), &bsalt, &bsalt_size) != 0) {
+    int ok = 1;
+
+    if (base64_decode(esalt.c_str(), esalt.size(), &bsalt, &salt_len) != 0)
+      ok = 0;
+    if (base64_decode(eedek.c_str(), eedek.size(), &bedek, &edek_len) != 0)
+      ok = 0;
+    if (base64_decode(enonce.c_str(), enonce.size(), &bnonce, &nonce_len) != 0)
+      ok = 0;
+    if (base64_decode(etag.c_str(), etag.size(), &btag, &tag_len) != 0)
+      ok = 0;
+
+    if (salt_len != SALT_SIZE)
+      ok = 0;
+    if (edek_len != DEK_SIZE)
+      ok = 0;
+    if (nonce_len != NONCE_SIZE)
+      ok = 0;
+    if (tag_len != TAG_SIZE)
+      ok = 0;
+
+    if (ok) {
+      memcpy(params.salt, bsalt, SALT_SIZE);
+      memcpy(wrapped.edek, bedek, DEK_SIZE);
+      memcpy(wrapped.nonce, bnonce, NONCE_SIZE);
+      memcpy(wrapped.tag, btag, TAG_SIZE);
+    }
+
+    free(bsalt);
+    free(bedek);
+    free(bnonce);
+    free(btag);
+
+    if (!ok) {
+      spdlog::critical("Повреждён .cryptex");
       return 1;
     }
 
     std::string pass = readPassword();
-
-    unsigned char kek[32];
-    std::uint32_t t_cost = json["t_cost"].get<std::uint32_t>();
-    std::uint32_t m_cost = json["m_cost"].get<std::uint32_t>();
-    std::uint32_t parallelism = json["parallelism"].get<std::uint32_t>();
-    unsigned char salt[16];
-
-    if (bsalt_size != sizeof(salt)) {
-      free(bsalt);
-      return 1;
-    }
-
-    memcpy(salt, bsalt, sizeof(salt));
-    free(bsalt);
-    bsalt = NULL;
-
-    int rc =
-        argon2id_hash_raw(t_cost, m_cost, parallelism, pass.data(), pass.size(),
-                          salt, sizeof(salt), kek, sizeof(kek));
-
-    if (rc != ARGON2_OK) {
-      spdlog::critical("Не удалось сгенерировать KEK");
-      return 1;
-    }
-
-    std::string etag = json["tag"].get<std::string>();
-    unsigned char *btag = NULL;
-    size_t btag_size = 0;
-
-    if (base64_decode(etag.c_str(), etag.size(), &btag, &btag_size) != 0) {
-      return 1;
-    }
-
+    int rc = keys_unlock(pass.data(), pass.size(), &params, &wrapped, dek);
     OPENSSL_cleanse(pass.data(), pass.size());
 
-    unsigned char nonce[NONCE_SIZE];
-    memset(nonce, 0, sizeof(nonce));
-
-    DecryptInput di;
-    memcpy(di.dek, kek, sizeof(di.dek));
-    memcpy(di.nonce, nonce, sizeof(di.nonce));
-    memcpy(di.tag, btag, sizeof(di.tag));
-    free(btag);
-
-    std::string bedek = json["edek"].get<std::string>();
-    unsigned char *bdek = NULL;
-    size_t bdek_size = 0;
-
-    if (base64_decode(bedek.c_str(), bedek.size(), &bdek, &bdek_size) != 0) {
-      return 1;
-    }
-
-    di.encdata = bdek;
-    di.encdata_size = bdek_size;
-
-    DecryptOutput doo;
-    unsigned char *dek = (unsigned char *)malloc(bdek_size);
-    doo.data = dek;
-
-    if (decrypt_data(&di, &doo) == 1) {
+    if (rc != 0) {
       spdlog::critical("Decrypt dek error");
       return 1;
     }
@@ -432,6 +379,7 @@ public:
     struct stat indexstat;
 
     if (fstat(index_filefd, &indexstat) == -1) {
+      close(index_filefd);
       spdlog::critical("stat error");
       return 1;
     };
@@ -445,9 +393,10 @@ public:
     void *indexmmap = mmap(NULL, indexstat.st_size, PROT_READ,
                            MAP_SHARED | MAP_POPULATE, index_filefd, 0);
 
+    close(index_filefd);
+
     if (indexmmap == MAP_FAILED) {
       spdlog::critical("Map failed");
-      close(fdfd);
       return 1;
     }
 
@@ -490,7 +439,6 @@ public:
     }
 
     this->db = db;
-    memcpy(this->dek, dek, sizeof(this->dek));
     return 0;
   }
 
