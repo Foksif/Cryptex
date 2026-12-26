@@ -341,6 +341,69 @@ public:
     return size_read;
   }
 
+  static int cryptex_mkdir(const char *path, mode_t mode) {
+    spdlog::info("EVENT: create {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    char *copy_path = strdup(path);
+    int pointer = 0;
+    int path_len = strlen(copy_path);
+    for (int i = path_len; i > 0; i--) {
+      if (copy_path[i] == '/') {
+        pointer = i;
+        break;
+      }
+    }
+
+    copy_path[pointer++] = '\0';
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), copy_path, &node_id,
+                           &is_dir)) != 0) {
+      free(copy_path);
+      return -ret;
+    }
+
+    if (!is_dir) {
+      free(copy_path);
+      return -ENOTDIR;
+    }
+
+    const char *sql =
+        "INSERT INTO nodes (parent_id, name, is_dir, size) VALUES "
+        "(?1, ?2, 1, 0);";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      free(copy_path);
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+    sqlite3_bind_text(stmt, 2, copy_path + pointer, -1, SQLITE_TRANSIENT);
+    free(copy_path);
+
+    int rc = sqlite3_step(stmt);
+
+    if (rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+
+    sqlite3_finalize(stmt);
+    return 0;
+  }
+
   static int cryptex_statfs(const char *path, struct statvfs *stbuf) {
     spdlog::info("EVENT: statfs {}", path);
 
@@ -675,6 +738,7 @@ public:
   static inline const struct fuse_operations hello_oper = {
       .getattr = hello_getattr,
       .readlink = cryptex_readlink,
+      .mkdir = cryptex_mkdir,
       .symlink = cryptex_symlink,
       .open = hello_open,
       .read = hello_read,
