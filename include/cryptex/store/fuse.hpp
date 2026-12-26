@@ -105,11 +105,14 @@ public:
       stbuf->st_blksize = 1024;
       stbuf->st_blocks = chunks_length / 6 * 2;
 
-      if (is_dir) {
+      if (is_dir == 0) {
+        stbuf->st_mode = S_IFREG | 0600;
+        stbuf->st_nlink = 1;
+      } else if (is_dir == 1) {
         stbuf->st_mode = S_IFDIR | 0700;
         stbuf->st_nlink = 2;
-      } else {
-        stbuf->st_mode = S_IFREG | 0600;
+      } else if (is_dir == 2) {
+        stbuf->st_mode = S_IFLNK | 0777;
         stbuf->st_nlink = 1;
       }
 
@@ -336,7 +339,7 @@ public:
     return size_read;
   }
 
-  static int ctyptex_symlink(const char *target, const char *linkpath) {
+  static int cryptex_symlink(const char *target, const char *linkpath) {
     spdlog::info("EVENT: symlink {} -> {}", linkpath, target);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
@@ -352,8 +355,9 @@ public:
       }
     }
 
-    char *path = (char *)malloc(last_slash - target);
-    memcpy(path, target, last_slash - target);
+    char *path = (char *)malloc(last_slash - linkpath + 1);
+    memcpy(path, linkpath, last_slash - linkpath + 1);
+    path[last_slash - linkpath] = '\0';
 
     sqlite3_int64 node_id;
     int is_dir;
@@ -361,19 +365,97 @@ public:
     int ret;
     if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
         0) {
+      spdlog::error("Resolving path: {}, for: {}",
+                    std::system_category().message(ret), path);
       free(path);
       return -ret;
     }
     free(path);
 
-    if (!is_dir) {
+    if (is_dir != 1) {
       return -ENOTDIR;
     }
-    // Стало лень
-  }
-  // static int ctyptex_readlink(const char *path, char *buf, size_t size) {}
 
-  static int ctyptex_access(const char *path, int mask) {
+    const char *sql =
+        "INSERT INTO nodes (parent_id, name, symlinkto, is_dir) VALUES "
+        "(?1, ?2, ?3, 2);";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+    sqlite3_bind_text(stmt, 2, last_slash + 1, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, target, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+
+    if (rc != SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+
+    sqlite3_finalize(stmt);
+
+    return 0;
+  }
+
+  static int cryptex_readlink(const char *path, char *buf, size_t size) {
+    spdlog::info("EVENT: readlink {}", path);
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    if (is_dir != 2) {
+      return -EINVAL;
+    }
+
+    const char *sql = "SELECT symlinkto FROM nodes "
+                      "WHERE id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      const char *symlinkto = (char *)sqlite3_column_text(stmt, 0);
+      size_t len = strlen(symlinkto);
+      if (len >= size) {
+        return -ENAMETOOLONG;
+      }
+
+      memcpy(buf, symlinkto, len + 1);
+      sqlite3_finalize(stmt);
+      return 0;
+    } else if (rc == SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    } else {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    }
+  }
+
+  static int cryptex_access(const char *path, int mask) {
     spdlog::info("EVENT: access {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
@@ -532,12 +614,14 @@ public:
 
   static inline const struct fuse_operations hello_oper = {
       .getattr = hello_getattr,
+      .readlink = cryptex_readlink,
+      .symlink = cryptex_symlink,
       .open = hello_open,
       .read = hello_read,
       .readdir = hello_readdir,
       .init = hello_init,
       .destroy = ctyptex_fuse_destroy,
-      .access = ctyptex_access,
+      .access = cryptex_access,
       .create = cryptex_create,
       .utimens = cryptex_utimens,
   };

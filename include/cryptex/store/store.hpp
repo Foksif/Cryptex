@@ -60,7 +60,7 @@ public:
         "  name       TEXT    NOT NULL,\n"
         "  symlinkto  TEXT    DEFAULT NULL,\n"
         "  chunks     BLOB    DEFAULT NULL,\n"
-        "  is_dir     INTEGER NOT NULL CHECK (is_dir IN (0, 1, 2)),\n"
+        "  is_dir     INTEGER NOT NULL,\n"
         "  size       INTEGER NOT NULL DEFAULT 0,\n"
         "  mtime      INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * "
         "1000 AS INTEGER)),\n"
