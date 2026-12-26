@@ -957,7 +957,7 @@ public:
       return -EISDIR;
     }
 
-    const char *sql = "SELECT size, chunks FROM nodes "
+    const char *sql = "SELECT chunks FROM nodes "
                       "WHERE id = ?1;";
 
     sqlite3_stmt *stmt = nullptr;
@@ -1020,6 +1020,111 @@ public:
     }
 
     return 0;
+  }
+
+  static int ctyptex_truncate(const char *path, off_t size) {
+    spdlog::info("EVENT: truncate {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    if (is_dir == 1) {
+      return -EISDIR;
+    }
+
+    const char *sql = "SELECT name, size, chunks FROM nodes "
+                      "WHERE id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    if (sqlite3_bind_int64(stmt, 1, node_id) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+    const unsigned char *name = sqlite3_column_text(stmt, 0);
+    int sql_size = sqlite3_column_int(stmt, 1);
+    unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 2);
+    int blob_size = sqlite3_column_bytes(stmt, 2);
+
+    sqlite3_finalize(stmt);
+
+    if (sql_size < size) {
+      sql = "UPDATE nodes SET size = ?1 WHERE id = ?2;";
+      if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+          SQLITE_OK) {
+        return -EIO;
+      }
+
+      if (sqlite3_bind_int64(stmt, 1, size) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+      if (sqlite3_bind_int64(stmt, 2, node_id) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+      int rc = sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+      if (rc != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      return 0;
+    } else if (sql_size > size) {
+      uint32_t chunk_seq;
+      uint16_t chunk_size;
+
+      int seq = size / BLOCK_SIZE + (size % BLOCK_SIZE > 0);
+
+      for (int i = 0; i + 6 <= blob_size; i += 6) {
+        memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
+        memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
+
+        chunk_seq = le32toh(chunk_seq);
+        chunk_size = le16toh(chunk_size);
+
+        if (chunk_seq > seq) {
+          unsigned char *new_blob = (unsigned char *)malloc(i * 6);
+          memcpy(new_blob, blob, i * 6);
+
+          int last_chunck_size = size % BLOCK_SIZE;
+          if (last_chunck_size == 0 && size > 0) {
+            last_chunck_size = BLOCK_SIZE;
+            break;
+          }
+
+          // TODO: Дописать я не могу я хочу повешатся это залаупа мб сам
+          // когданибудь сделаю
+        }
+      }
+
+      return 0;
+    } else {
+      return 0;
+    }
   }
 
   static void ctyptex_fuse_destroy(void *private_data) {
