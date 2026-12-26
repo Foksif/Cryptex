@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cryptex/store/store.hpp"
@@ -730,6 +731,157 @@ public:
     return 0;
   }
 
+  static int cryptex_rmdir(const char *path) {
+    spdlog::info("EVENT: rmdir {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    if (is_dir != 1) {
+      return -ENOTDIR;
+    }
+
+    const char *sql = "SELECT name FROM nodes "
+                      "WHERE parent_id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    if (sqlite3_bind_int64(stmt, 1, node_id) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_ROW) {
+      return -ENOTEMPTY;
+    } else if (rc != SQLITE_DONE) {
+      return -EIO;
+    }
+
+    sql = "DELETE FROM nodes WHERE id = ?1;";
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    if (sqlite3_bind_int64(stmt, 1, node_id) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+    int rcC = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rcC != SQLITE_DONE) {
+      return -EIO;
+    }
+
+    return 0;
+  }
+
+  static int cryptex_unlink(const char *path) {
+    spdlog::info("EVENT: unlink {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    if (is_dir == 1) {
+      return -EISDIR;
+    }
+
+    const char *sql = "SELECT size, chunks FROM nodes "
+                      "WHERE id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
+      return -EIO;
+    }
+
+    if (sqlite3_bind_int64(stmt, 1, node_id) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      const unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 1);
+      int blob_size = sqlite3_column_bytes(stmt, 1);
+
+      uint32_t chunk_seq;
+      uint16_t chunk_size;
+      for (int i = 0; i + 6 <= blob_size; i += 6) {
+        memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
+        memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
+
+        chunk_seq = le32toh(chunk_seq);
+        chunk_size = le16toh(chunk_size);
+
+        char filename[16];
+
+        if (encrypt_filename(node_id, chunk_seq, self->store.getDEK(),
+                             filename) != 0) {
+          sqlite3_finalize(stmt);
+          return -EIO;
+        };
+
+        if (unlinkat(self->store.getFilepathFD(),
+                     (std::string("chunks/") + filename).c_str(), 0) == -1) {
+          spdlog::warn("Не удалось удалить чанк: {}", filename);
+        }
+      }
+    }
+
+    sql = "DELETE FROM nodes WHERE id = ?1;";
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      return -EIO;
+    }
+
+    if (sqlite3_bind_int64(stmt, 1, node_id) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      return -EIO;
+    }
+    int rcC = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rcC != SQLITE_DONE) {
+      return -EIO;
+    }
+
+    return 0;
+  }
+
   static void ctyptex_fuse_destroy(void *private_data) {
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
     self->store.save_db_image();
@@ -739,6 +891,8 @@ public:
       .getattr = hello_getattr,
       .readlink = cryptex_readlink,
       .mkdir = cryptex_mkdir,
+      .unlink = cryptex_unlink,
+      .rmdir = cryptex_rmdir,
       .symlink = cryptex_symlink,
       .open = hello_open,
       .read = hello_read,
