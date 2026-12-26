@@ -21,6 +21,8 @@
 
 #include "cryptex/store/store.hpp"
 
+#define BLOCK_SIZE 1024
+
 namespace cryptex {
 
 inline struct fuse *fuse;
@@ -102,8 +104,8 @@ public:
       stbuf->st_ctim = mtim;
       stbuf->st_atim = mtim;
       stbuf->st_ino = node_id;
-      stbuf->st_blksize = 1024;
-      stbuf->st_blocks = chunks_length / 6 * 2;
+      stbuf->st_blksize = BLOCK_SIZE;
+      stbuf->st_blocks = chunks_length / 6 * (BLOCK_SIZE / 512);
 
       if (is_dir == 0) {
         stbuf->st_mode = S_IFREG | 0600;
@@ -235,9 +237,9 @@ public:
       return -ret;
     }
 
-    uint32_t seq = (off_t)offset / 1024;
-    uint16_t size_read =
-        std::min((uint16_t)(1024 - (offset % 1024)), (uint16_t)size);
+    uint32_t seq = (off_t)offset / BLOCK_SIZE;
+    uint16_t size_read = std::min(
+        (uint16_t)(BLOCK_SIZE - (offset % BLOCK_SIZE)), (uint16_t)size);
     uint16_t size_to_read = 0;
 
     const char *sql = "SELECT size, chunks FROM nodes "
@@ -337,6 +339,64 @@ public:
     memset(buf + size_to_read, 0, size_read - size_to_read);
 
     return size_read;
+  }
+
+  static int cryptex_statfs(const char *path, struct statvfs *stbuf) {
+    spdlog::info("EVENT: statfs {}", path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+    *stbuf = {};
+
+    struct statvfs fsstbuf;
+    int res = fstatvfs(self->store.getFilepathFD(), &fsstbuf);
+    if (res < 0) {
+      spdlog::error("fstatfs: {}", std::system_category().message(errno));
+      return -errno;
+    }
+
+    const char *sql =
+        "SELECT COUNT(*) AS row_count, COALESCE(SUM(LENGTH(chunks)), 0) AS "
+        "total_chunks_bytes FROM nodes;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
+      return -EIO;
+    }
+
+    sqlite3_int64 used_inodes;
+    sqlite3_int64 used_blocks;
+
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      used_inodes = sqlite3_column_int64(stmt, 0);
+      used_blocks = sqlite3_column_int64(stmt, 1) / 6;
+    } else if (rc == SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    } else {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    }
+
+    stbuf->f_bsize = BLOCK_SIZE;
+    stbuf->f_frsize = BLOCK_SIZE;
+
+    stbuf->f_bfree = (fsstbuf.f_bfree * fsstbuf.f_frsize / stbuf->f_frsize);
+    stbuf->f_bavail = stbuf->f_bfree;
+    stbuf->f_blocks = stbuf->f_bfree + used_blocks;
+
+    stbuf->f_files = INT64_MAX;
+    stbuf->f_ffree = stbuf->f_files - used_inodes;
+    stbuf->f_favail = stbuf->f_ffree;
+
+    stbuf->f_namemax = 4096;
+    sqlite3_finalize(stmt);
+    return 0;
   }
 
   static int cryptex_symlink(const char *target, const char *linkpath) {
@@ -618,6 +678,7 @@ public:
       .symlink = cryptex_symlink,
       .open = hello_open,
       .read = hello_read,
+      .statfs = cryptex_statfs,
       .readdir = hello_readdir,
       .init = hello_init,
       .destroy = ctyptex_fuse_destroy,
