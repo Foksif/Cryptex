@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <endian.h>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define FUSE_USE_VERSION 31
 
@@ -27,6 +29,8 @@
 namespace cryptex {
 
 inline struct fuse *fuse;
+
+inline static char temp_buf[BLOCK_SIZE];
 
 class Fuse {
 private:
@@ -221,9 +225,132 @@ public:
     return 0;
   }
 
+  int cryptex_write(const char *path, const char *buf, size_t size,
+                    off_t offset, struct fuse_file_info *fi) {
+    (void)fi;
+    spdlog::info("EVENT: write {}, size: {}, by: {}", path, size, offset);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    sqlite3_int64 node_id;
+    int is_dir;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), path, &node_id, &is_dir)) !=
+        0) {
+      return -ret;
+    }
+
+    uint32_t seq = (off_t)offset / BLOCK_SIZE;
+    uint16_t size_write = std::min(
+        (uint16_t)(BLOCK_SIZE - (offset % BLOCK_SIZE)), (uint16_t)size);
+    uint16_t size_to_end = ((seq + 1) * BLOCK_SIZE) - offset + size_write;
+    uint64_t new_size = offset + size;
+
+    const char *sql = "SELECT size,chunks FROM nodes "
+                      "WHERE id = ?1;";
+
+    sqlite3_stmt *stmt = nullptr;
+
+    if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+      spdlog::error("Error while preparing sql statement");
+      return -EIO;
+    }
+
+    sqlite3_bind_int64(stmt, 1, node_id);
+
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
+      const unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 1);
+      int blob_size = sqlite3_column_bytes(stmt, 1);
+
+      int newblob_size = blob_size + sizeof(uint32_t) + sizeof(uint16_t);
+      unsigned char *newblob = (unsigned char *)malloc(newblob_size);
+      bool found = false;
+
+      new_size = std::max((uint64_t)size, new_size);
+
+      uint32_t chunk_seq;
+      uint16_t chunk_size;
+      for (int i = 0; i + 6 <= blob_size; i += 6) {
+        memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
+        memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
+
+        chunk_seq = le32toh(chunk_seq);
+        chunk_size = le16toh(chunk_size);
+
+        if (chunk_seq == seq) {
+          memcpy(newblob, blob, blob_size);
+          newblob_size = blob_size;
+
+          uint16_t chunk_size = htole16(size_to_end);
+          memcpy(newblob + i + sizeof(chunk_seq), &chunk_size,
+                 sizeof(chunk_size));
+          found = true;
+          break;
+        }
+        if (chunk_seq > seq) {
+          const size_t offset = i * 6;
+          memcpy(newblob, blob, offset);
+          memcpy(newblob + offset + 6, blob + offset, blob_size - offset);
+
+          uint32_t chunk_sequence = htole32(size_to_end);
+          uint16_t chunk_size = htole16(size_to_end);
+          memcpy(newblob + i, &chunk_sequence, sizeof(chunk_sequence));
+          memcpy(newblob + i + sizeof(chunk_sequence), &chunk_size,
+                 sizeof(chunk_size));
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        uint32_t chunk_sequence = htole32(size_to_end);
+        uint16_t chunk_size = htole16(size_to_end);
+        memcpy(newblob + blob_size, &chunk_sequence, sizeof(chunk_sequence));
+        memcpy(newblob + blob_size + sizeof(chunk_sequence), &chunk_size,
+               sizeof(chunk_size));
+      }
+      sqlite3_finalize(stmt);
+
+      sqlite3_prepare_v2(
+          self->store.getDB(),
+          "UPDATE nodes SET size = ?1, chunks = ?2 WHERE id = ?3", -1, &stmt,
+          NULL);
+
+      sqlite3_bind_int64(stmt, 1, new_size);
+      sqlite3_bind_blob(stmt, 2, newblob, newblob_size, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(stmt, 3, node_id);
+
+      int rc = sqlite3_step(stmt);
+
+      if (rc != SQLITE_DONE) {
+        spdlog::error("Error while changing db file stats");
+        return -EIO;
+      }
+
+      sqlite3_finalize(stmt);
+      free(newblob);
+    } else if (rc == SQLITE_DONE) {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    } else {
+      sqlite3_finalize(stmt);
+      spdlog::error("Error while reading file");
+      return -EIO;
+    }
+
+    memset(temp_buf, 0, size_to_end - size_write);
+
+    // Осталось только дописать чтение чанка если он существует
+    // TODO в общем
+    return size_write;
+  }
+
   static int hello_read(const char *path, char *buf, size_t size, off_t offset,
                         struct fuse_file_info *fi) {
-    size_t len;
     (void)fi;
     spdlog::info("EVENT: read {}, size: {}, by: {}", path, size, offset);
 
@@ -267,8 +394,8 @@ public:
       uint32_t chunk_seq;
       uint16_t chunk_size;
       for (int i = 0; i + 6 <= blob_size; i += 6) {
-        memcpy(&seq, blob + i, sizeof(seq));
-        memcpy(&chunk_size, blob + i + sizeof(seq), sizeof(chunk_size));
+        memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
+        memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
 
         chunk_seq = le32toh(chunk_seq);
         chunk_size = le16toh(chunk_size);
@@ -281,6 +408,8 @@ public:
           break;
         }
       }
+
+      sqlite3_finalize(stmt);
     } else if (rc == SQLITE_DONE) {
       sqlite3_finalize(stmt);
       spdlog::error("Error while reading file");
@@ -311,9 +440,15 @@ public:
         return -EIO;
       }
 
-      uint32_t filesize = TAG_SIZE + NONCE_SIZE + size_to_read;
-      void *mapping = mmap(NULL, filesize, PROT_READ, MAP_SHARED | MAP_POPULATE,
-                           chunk_fd, 0);
+      struct stat chunkstat;
+      if (fstat(chunk_fd, &chunkstat) == -1) {
+        spdlog::critical("Couldn't stat  chunk file: {}",
+                         std::system_category().message(errno));
+        return -EIO;
+      }
+
+      void *mapping = mmap(NULL, chunkstat.st_size, PROT_READ,
+                           MAP_SHARED | MAP_POPULATE, chunk_fd, 0);
       close(chunk_fd);
 
       DecryptInput input;
@@ -323,10 +458,15 @@ public:
       memcpy(input.dek, self->store.getDEK(), sizeof(input.dek));
       input.encdata =
           (unsigned char *)mapping + sizeof(input.tag) + sizeof(input.nonce);
-      input.encdata_size = filesize - sizeof(input.tag) - sizeof(input.nonce);
+      input.encdata_size =
+          chunkstat.st_size - sizeof(input.tag) - sizeof(input.nonce);
 
       DecryptOutput output;
-      output.data = (unsigned char *)buf;
+      if (input.encdata_size > size)
+        output.data = (unsigned char *)temp_buf;
+      else
+        output.data = (unsigned char *)buf;
+
       output.data_capacity = input.encdata_size;
 
       if (decrypt_data(&input, &output) == 1) {
@@ -334,7 +474,7 @@ public:
         return -EIO;
       }
 
-      munmap(mapping, filesize);
+      munmap(mapping, chunkstat.st_size);
     }
 
     memset(buf + size_to_read, 0, size_read - size_to_read);
@@ -343,7 +483,7 @@ public:
   }
 
   static int cryptex_mkdir(const char *path, mode_t mode) {
-    spdlog::info("EVENT: create {}", path);
+    spdlog::info("EVENT: mkdir {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
 
