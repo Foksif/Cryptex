@@ -1127,6 +1127,374 @@ public:
     }
   }
 
+  static int cryptex_rename(const char *old_path, const char *new_path,
+                            unsigned int flags) {
+
+    spdlog::info("EVENT: rename {}", old_path);
+
+    Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
+
+    if (fuse_get_context()->uid != self->uid) {
+      return -EACCES;
+    }
+
+    sqlite3_int64 node_id_old_path;
+    int is_dir_old_path;
+
+    int ret;
+    if ((ret = resolvePath(self->store.getDB(), old_path, &node_id_old_path,
+                           &is_dir_old_path)) != 0) {
+      return -ret;
+    }
+
+    char *copy_new_path = strdup(new_path);
+    int pointer = 0;
+    int new_path_len = strlen(copy_new_path);
+    for (int i = new_path_len; i > 0; i--) {
+      if (copy_new_path[i] == '/') {
+        pointer = i;
+        break;
+      }
+    }
+
+    copy_new_path[pointer++] = '\0';
+
+    sqlite3_int64 node_id_new_path;
+    int is_dir_new_path;
+
+    if ((ret = resolvePath(self->store.getDB(), copy_new_path,
+                           &node_id_new_path, &is_dir_new_path)) != 0) {
+      return -ret;
+    }
+
+    if (is_dir_new_path != 1) {
+      return -ENOTDIR;
+    }
+
+    sqlite3_int64 node_id_new_file;
+    int is_dir_new_file;
+
+    ret = resolvePath(self->store.getDB(), copy_new_path + pointer,
+                      &node_id_new_file, &is_dir_new_file);
+
+    if (ret == 0) {
+      if (is_dir_new_file == 1) {
+        if (is_dir_old_path == 0) {
+          free(copy_new_path);
+          return -ENOTDIR;
+        }
+
+        const char *sql = "SELECT name FROM nodes "
+                          "WHERE parent_id = ?1;";
+
+        sqlite3_stmt *stmt = nullptr;
+
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_file) != SQLITE_OK) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          return -EIO;
+        }
+        int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc == SQLITE_ROW) {
+          free(copy_new_path);
+          return -ENOTEMPTY;
+        } else if (rc != SQLITE_DONE) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        sql = "DELETE FROM nodes WHERE id = ?1;";
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_file) != SQLITE_OK) {
+          sqlite3_finalize(stmt);
+          free(copy_new_path);
+          return -EIO;
+        }
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        sql = "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3;";
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_path) != SQLITE_OK) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_text(stmt, 2, copy_new_path + pointer, -1,
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 3, node_id_old_path) != SQLITE_OK) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          return -EIO;
+        }
+
+        rc = sqlite3_step(stmt);
+
+        if (rc != SQLITE_DONE) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          return -EIO;
+        }
+
+        free(copy_new_path);
+        sqlite3_finalize(stmt);
+
+        return 0;
+      } else if (is_dir_new_file == 0) {
+        if (is_dir_old_path == 1) {
+          free(copy_new_path);
+          return -EISDIR;
+        }
+
+        if (sqlite3_exec(self->store.getDB(), "BEGIN IMMEDIATE;", nullptr,
+                         nullptr, nullptr) != SQLITE_OK) {
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        const char *sql = "SELECT chunks FROM nodes "
+                          "WHERE id = ?1;";
+
+        sqlite3_stmt *stmt = nullptr;
+
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          spdlog::error("Error while preparing sql statement");
+          free(copy_new_path);
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_file) != SQLITE_OK) {
+          free(copy_new_path);
+          sqlite3_finalize(stmt);
+          sqlite3_exec(self->store.getDB(), "ROLLBACK;", nullptr, nullptr,
+                       nullptr);
+          return -EIO;
+        }
+
+        char **chunks_names = NULL;
+        int chunks_count = 0;
+
+        auto cleanup = [&]() {
+          for (int i = 0; i < chunks_count; i++) {
+            free(chunks_names[i]);
+          }
+
+          free(chunks_names);
+          free(copy_new_path);
+
+          if (stmt != nullptr) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
+          }
+
+          sqlite3_exec(self->store.getDB(), "ROLLBACK;", nullptr, nullptr,
+                       nullptr);
+        };
+
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+          const unsigned char *blob =
+              (unsigned char *)sqlite3_column_blob(stmt, 1);
+          int blob_size = sqlite3_column_bytes(stmt, 1);
+
+          uint32_t chunk_seq;
+          uint16_t chunk_size;
+          for (int i = 0; i + 6 <= blob_size; i += 6) {
+            memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
+            memcpy(&chunk_size, blob + i + sizeof(chunk_seq),
+                   sizeof(chunk_size));
+
+            chunk_seq = le32toh(chunk_seq);
+            chunk_size = le16toh(chunk_size);
+
+            char filename[16];
+
+            if (encrypt_filename(node_id_new_file, chunk_seq,
+                                 self->store.getDEK(), filename) != 0) {
+              cleanup();
+              return -EIO;
+            };
+
+            char **tmp = (char **)realloc(chunks_names,
+                                          (chunks_count + 1) * sizeof(char *));
+
+            if (tmp == NULL) {
+              cleanup();
+              return -ENOMEM;
+            }
+
+            chunks_names = tmp;
+
+            char *chunk_name = (char *)malloc(strlen(filename) + 1);
+            if (chunk_name == NULL) {
+              cleanup();
+              return -ENOMEM;
+            }
+
+            strcpy(chunk_name, filename);
+
+            chunks_names[chunks_count] = chunk_name;
+            chunks_count++;
+          }
+        } else if (rc != SQLITE_DONE) {
+          cleanup();
+          return -EIO;
+        }
+
+        sqlite3_finalize(stmt);
+        stmt = nullptr;
+
+        sql = "DELETE FROM nodes WHERE id = ?1;";
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_file) != SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+        int rcC = sqlite3_step(stmt);
+
+        if (rcC != SQLITE_DONE) {
+          cleanup();
+          return -EIO;
+        }
+
+        sql = "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3;";
+
+        if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+            SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 1, node_id_new_path) != SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        if (sqlite3_bind_text(stmt, 2, copy_new_path + pointer, -1,
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        if (sqlite3_bind_int64(stmt, 3, node_id_old_path) != SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        rc = sqlite3_step(stmt);
+
+        if (rc != SQLITE_DONE) {
+          cleanup();
+          return -EIO;
+        }
+
+        sqlite3_finalize(stmt);
+        stmt = nullptr;
+
+        if (sqlite3_exec(self->store.getDB(), "COMMIT;", nullptr, nullptr,
+                         nullptr) != SQLITE_OK) {
+          cleanup();
+          return -EIO;
+        }
+
+        for (int i = 0; i < chunks_count; i++) {
+          if (unlinkat(self->store.getFilepathFD(),
+                       (std::string("chunks/") + chunks_names[i]).c_str(),
+                       0) != 0) {
+            spdlog::warn("Не удалось удалить чанк: {}", chunks_names[i]);
+          }
+          free(chunks_names[i]);
+        }
+
+        free(chunks_names);
+        free(copy_new_path);
+        return 0;
+      } else {
+        // TODO: Симлинки потом надо будет сделать их вроде тоже можно
+        free(copy_new_path);
+        return -EIO;
+      }
+    } else if (ret == ENOENT) {
+      const char *sql =
+          "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3;";
+
+      sqlite3_stmt *stmt = nullptr;
+
+      if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+          SQLITE_OK) {
+        free(copy_new_path);
+        return -EIO;
+      }
+
+      if (sqlite3_bind_int64(stmt, 1, node_id_new_path) != SQLITE_OK) {
+        free(copy_new_path);
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      if (sqlite3_bind_text(stmt, 2, copy_new_path + pointer, -1,
+                            SQLITE_TRANSIENT) != SQLITE_OK) {
+        free(copy_new_path);
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      if (sqlite3_bind_int64(stmt, 3, node_id_old_path) != SQLITE_OK) {
+        free(copy_new_path);
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      int rc = sqlite3_step(stmt);
+
+      if (rc != SQLITE_DONE) {
+        free(copy_new_path);
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      free(copy_new_path);
+      sqlite3_finalize(stmt);
+      return 0;
+    } else {
+      free(copy_new_path);
+      return -ret;
+    }
+  }
+
   static void ctyptex_fuse_destroy(void *private_data) {
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
     self->store.save_db_image();
@@ -1139,6 +1507,7 @@ public:
       .unlink = cryptex_unlink,
       .rmdir = cryptex_rmdir,
       .symlink = cryptex_symlink,
+      .rename = cryptex_rename,
       .open = hello_open,
       .read = hello_read,
       .statfs = cryptex_statfs,
