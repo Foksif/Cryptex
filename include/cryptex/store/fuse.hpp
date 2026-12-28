@@ -1022,7 +1022,9 @@ public:
     return 0;
   }
 
-  static int ctyptex_truncate(const char *path, off_t size) {
+  static int ctyptex_truncate(const char *path, off_t size,
+                              struct fuse_file_info *fi) {
+    (void)fi;
     spdlog::info("EVENT: truncate {}", path);
 
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
@@ -1067,6 +1069,8 @@ public:
     int sql_size = sqlite3_column_int(stmt, 1);
     unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 2);
     int blob_size = sqlite3_column_bytes(stmt, 2);
+    std::vector<unsigned char> data(blob, blob + blob_size);
+    std::vector<uint32_t> drop;
 
     sqlite3_finalize(stmt);
 
@@ -1087,10 +1091,10 @@ public:
       }
       int rc = sqlite3_step(stmt);
       sqlite3_finalize(stmt);
-      if (rc != SQLITE_ROW) {
-        sqlite3_finalize(stmt);
+      if (rc != SQLITE_DONE)
         return -EIO;
-      }
+      if (self->store.save_db_image() != 0)
+        return -EIO;
 
       return 0;
     } else if (sql_size > size) {
@@ -1098,26 +1102,77 @@ public:
       uint16_t chunk_size;
 
       int seq = size / BLOCK_SIZE + (size % BLOCK_SIZE > 0);
+      int new_len = 0;
 
       for (int i = 0; i + 6 <= blob_size; i += 6) {
-        memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
-        memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
+        memcpy(&chunk_seq, data.data() + i, sizeof(chunk_seq));
+        memcpy(&chunk_size, data.data() + i + sizeof(chunk_seq),
+               sizeof(chunk_size));
 
         chunk_seq = le32toh(chunk_seq);
         chunk_size = le16toh(chunk_size);
+        off_t full = size / BLOCK_SIZE;
+        off_t tail = size % BLOCK_SIZE;
 
-        if (chunk_seq > seq) {
-          unsigned char *new_blob = (unsigned char *)malloc(i * 6);
-          memcpy(new_blob, blob, i * 6);
+        if (chunk_seq > full || (chunk_seq == full && tail == 0)) {
+          drop.push_back(chunk_seq);
+          continue;
+        }
 
-          int last_chunck_size = size % BLOCK_SIZE;
-          if (last_chunck_size == 0 && size > 0) {
-            last_chunck_size = BLOCK_SIZE;
-            break;
-          }
+        if (chunk_seq == full && chunk_size > tail) {
+          uint16_t cut = htole16(tail);
+          memcpy(data.data() + i + 4, &cut, sizeof(cut));
+        }
 
-          // TODO: Дописать я не могу я хочу повешатся это залаупа мб сам
-          // когданибудь сделаю
+        new_len = i + 6;
+      }
+
+      data.resize(new_len);
+
+      sql = "UPDATE nodes SET size = ?1, chunks = ?2 WHERE id = ?3;";
+
+      if (sqlite3_prepare_v2(self->store.getDB(), sql, -1, &stmt, nullptr) !=
+          SQLITE_OK) {
+        return -EIO;
+      }
+
+      if (sqlite3_bind_int64(stmt, 1, size) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      int brc = data.empty() ? sqlite3_bind_zeroblob(stmt, 2, 0)
+                             : sqlite3_bind_blob(stmt, 2, data.data(),
+                                                 static_cast<int>(data.size()),
+                                                 SQLITE_TRANSIENT);
+
+      if (brc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      if (sqlite3_bind_int64(stmt, 3, node_id) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+
+      int rc = sqlite3_step(stmt);
+      if (rc != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return -EIO;
+      }
+      sqlite3_finalize(stmt);
+      if (self->store.save_db_image() != 0)
+        return -EIO;
+      for (uint32_t s : drop) {
+        char fname[17] = {0};
+        if (encrypt_filename(node_id, s, self->store.getDEK(), fname) != 0) {
+          spdlog::warn("Не удалось получить имя чанка {}", s);
+          continue;
+        }
+        if (unlinkat(self->store.getFilepathFD(),
+                     (std::string("chunks/") + fname).c_str(), 0) == -1) {
+          spdlog::warn("Не удалось удалить чанк: {}", fname);
         }
       }
 
@@ -1497,7 +1552,9 @@ public:
 
   static void ctyptex_fuse_destroy(void *private_data) {
     Fuse *self = static_cast<Fuse *>(fuse_get_context()->private_data);
-    self->store.save_db_image();
+    if (self->store.save_db_image() != 0)
+      spdlog::error("БД не сохранена");
+    sqlite3_close(self->store.getDB());
   }
 
   static inline const struct fuse_operations hello_oper = {
@@ -1508,6 +1565,7 @@ public:
       .rmdir = cryptex_rmdir,
       .symlink = cryptex_symlink,
       .rename = cryptex_rename,
+      .truncate = ctyptex_truncate,
       .open = hello_open,
       .read = hello_read,
       .statfs = cryptex_statfs,

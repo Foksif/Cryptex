@@ -446,7 +446,6 @@ public:
     sqlite3_int64 db_size = 0;
     unsigned char *raw_db = sqlite3_serialize(db, "main", &db_size, 0);
     if (!raw_db) {
-      sqlite3_close(db);
       return 1;
     }
 
@@ -495,7 +494,6 @@ public:
     free(otr.encdata);
 
     sqlite3_free(raw_db);
-    sqlite3_close(db);
 
     if (renameat(filepath_fd, "index.cryptex.temp", filepath_fd,
                  "index.cryptex") == -1) {
