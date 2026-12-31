@@ -222,11 +222,18 @@ public:
       return -ret;
     }
 
+    if (fi->flags & O_TRUNC) {
+      int rc = cryptex_truncate(path, 0, fi);
+      if (rc != 0) {
+        return rc;
+      }
+    }
+
     return 0;
   }
 
-  int cryptex_write(const char *path, const char *buf, size_t size,
-                    off_t offset, struct fuse_file_info *fi) {
+  static int cryptex_write(const char *path, const char *buf, size_t size,
+                           off_t offset, struct fuse_file_info *fi) {
     (void)fi;
     spdlog::info("EVENT: write {}, size: {}, by: {}", path, size, offset);
 
@@ -242,10 +249,17 @@ public:
     }
 
     uint32_t seq = (off_t)offset / BLOCK_SIZE;
-    uint16_t size_write = std::min(
-        (uint16_t)(BLOCK_SIZE - (offset % BLOCK_SIZE)), (uint16_t)size);
-    uint16_t size_to_end = ((seq + 1) * BLOCK_SIZE) - offset + size_write;
+    uint16_t size_write = static_cast<uint16_t>(std::min<size_t>(
+        BLOCK_SIZE - static_cast<size_t>(offset % BLOCK_SIZE), size));
+    uint32_t block_offset = static_cast<uint64_t>(offset) % BLOCK_SIZE;
     uint64_t new_size = offset + size;
+
+    uint32_t needed_size = block_offset + size_write;
+
+    uint32_t chunk_seq;
+    uint16_t chunk_size;
+
+    bool exists = false;
 
     const char *sql = "SELECT size,chunks FROM nodes "
                       "WHERE id = ?1;";
@@ -272,8 +286,6 @@ public:
 
       new_size = std::max((uint64_t)size, new_size);
 
-      uint32_t chunk_seq;
-      uint16_t chunk_size;
       for (int i = 0; i + 6 <= blob_size; i += 6) {
         memcpy(&chunk_seq, blob + i, sizeof(chunk_seq));
         memcpy(&chunk_size, blob + i + sizeof(chunk_seq), sizeof(chunk_size));
@@ -285,19 +297,24 @@ public:
           memcpy(newblob, blob, blob_size);
           newblob_size = blob_size;
 
-          uint16_t chunk_size = htole16(size_to_end);
+          needed_size = std::max<uint16_t>(
+              chunk_size, static_cast<uint16_t>(
+                              std::min<uint32_t>(needed_size, BLOCK_SIZE)));
+          uint16_t chunk_size = htole16(needed_size);
           memcpy(newblob + i + sizeof(chunk_seq), &chunk_size,
                  sizeof(chunk_size));
           found = true;
+          spdlog::info("chunk exists");
+          exists = true;
           break;
         }
         if (chunk_seq > seq) {
-          const size_t offset = i * 6;
-          memcpy(newblob, blob, offset);
-          memcpy(newblob + offset + 6, blob + offset, blob_size - offset);
+          spdlog::info("insert in middle");
+          memcpy(newblob, blob, i);
+          memcpy(newblob + i + 6, blob + i, blob_size - i);
 
-          uint32_t chunk_sequence = htole32(size_to_end);
-          uint16_t chunk_size = htole16(size_to_end);
+          uint32_t chunk_sequence = htole32(seq);
+          uint16_t chunk_size = htole16(needed_size);
           memcpy(newblob + i, &chunk_sequence, sizeof(chunk_sequence));
           memcpy(newblob + i + sizeof(chunk_sequence), &chunk_size,
                  sizeof(chunk_size));
@@ -306,8 +323,11 @@ public:
         }
       }
       if (!found) {
-        uint32_t chunk_sequence = htole32(size_to_end);
-        uint16_t chunk_size = htole16(size_to_end);
+        memcpy(newblob, blob, blob_size);
+        spdlog::info("insert in end");
+
+        uint32_t chunk_sequence = htole32(seq);
+        uint16_t chunk_size = htole16(needed_size);
         memcpy(newblob + blob_size, &chunk_sequence, sizeof(chunk_sequence));
         memcpy(newblob + blob_size + sizeof(chunk_sequence), &chunk_size,
                sizeof(chunk_size));
@@ -342,10 +362,94 @@ public:
       return -EIO;
     }
 
-    memset(temp_buf, 0, size_to_end - size_write);
+    memset(temp_buf, 0, needed_size - size_write);
 
-    // Осталось только дописать чтение чанка если он существует
-    // TODO в общем
+    const char chunks[] = "chunks/";
+    char filename[16 + sizeof(chunks)];
+    memcpy(filename, chunks, sizeof(chunks) - 1);
+    filename[sizeof(chunks) - 1 + 16] = '\0';
+
+    if (encrypt_filename(node_id, seq, self->store.getDEK(),
+                         filename + sizeof(chunks) - 1) != 0) {
+      spdlog::error("Cannot encrypt filename");
+      return -EIO;
+    }
+    spdlog::info("chunk_name inputs: node_id={} seq={}", node_id, seq);
+    spdlog::info("Encrypted chunkpath: {}", filename);
+
+    int chunk_fd =
+        openat(self->store.getFilepathFD(), filename,
+               O_RDWR | (exists ? 0 : O_CREAT | O_EXCL | O_TRUNC), 0644);
+    if (chunk_fd == -1) {
+      spdlog::critical("Couldn't open chunk file: {}",
+                       std::system_category().message(errno));
+      return -EIO;
+    }
+
+    struct stat chunkstat;
+    if (fstat(chunk_fd, &chunkstat) == -1) {
+      spdlog::critical("Couldn't stat  chunk file: {}",
+                       std::system_category().message(errno));
+      return -EIO;
+    }
+
+    size_t mmap_size = needed_size + TAG_SIZE + NONCE_SIZE;
+    ftruncate(chunk_fd, mmap_size);
+    void *mapping = mmap(NULL, mmap_size, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_POPULATE, chunk_fd, 0);
+    if (mapping == (void *)-1) {
+
+      spdlog::critical("mmap failed", std::system_category().message(errno));
+      return -EIO;
+    }
+    close(chunk_fd);
+
+    if (exists) {
+      DecryptInput input;
+      memcpy(input.tag, mapping, sizeof(input.tag));
+      memcpy(input.nonce, (char *)mapping + sizeof(input.tag),
+             sizeof(input.nonce));
+      memcpy(input.dek, self->store.getDEK(), sizeof(input.dek));
+      input.encdata =
+          (unsigned char *)mapping + sizeof(input.tag) + sizeof(input.nonce);
+      input.encdata_size =
+          chunkstat.st_size - sizeof(input.tag) - sizeof(input.nonce);
+
+      DecryptOutput output;
+      if (input.encdata_size > size)
+        output.data = (unsigned char *)temp_buf;
+      else
+        output.data = (unsigned char *)buf;
+
+      output.data_capacity = input.encdata_size;
+
+      if (decrypt_data(&input, &output) == 1) {
+        spdlog::critical("Decrypt data error");
+        return -EIO;
+      }
+    }
+
+    memcpy(temp_buf + block_offset, buf, size_write);
+
+    EncryptInput in;
+    in.data = (unsigned char *)temp_buf;
+    in.data_size = needed_size;
+    in.dek = self->store.getDEK();
+
+    EncryptOutput out;
+    out.encdata = (unsigned char *)mapping + TAG_SIZE + NONCE_SIZE;
+    out.encdata_capacity = needed_size;
+
+    if (encrypt_data(&in, &out) == 1) {
+      spdlog::critical("Encrypt data error");
+      return -EIO;
+    }
+
+    memcpy(mapping, out.tag, sizeof(out.tag));
+    memcpy((unsigned char *)mapping + sizeof(out.tag), out.nonce,
+           sizeof(out.nonce));
+
+    munmap(mapping, mmap_size);
     return size_write;
   }
 
@@ -366,9 +470,11 @@ public:
     }
 
     uint32_t seq = (off_t)offset / BLOCK_SIZE;
-    uint16_t size_read = std::min(
-        (uint16_t)(BLOCK_SIZE - (offset % BLOCK_SIZE)), (uint16_t)size);
+    uint16_t size_read = (uint16_t)std::min(
+        (uint64_t)(BLOCK_SIZE - (offset % BLOCK_SIZE)), (uint64_t)size);
     uint16_t size_to_read = 0;
+
+    spdlog::info("size_read: {}", size_read);
 
     const char *sql = "SELECT size, chunks FROM nodes "
                       "WHERE id = ?1;";
@@ -385,11 +491,13 @@ public:
 
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
-      sqlite3_int64 size = sqlite3_column_int64(stmt, 0);
+      sqlite3_int64 file_size = sqlite3_column_int64(stmt, 0);
       const unsigned char *blob = (unsigned char *)sqlite3_column_blob(stmt, 1);
       int blob_size = sqlite3_column_bytes(stmt, 1);
 
-      size_read = std::min(size_read, (uint16_t)(size - offset));
+      size_read = std::min(size_read, (uint16_t)((uint64_t)file_size - offset));
+      spdlog::info("size read: {}, file_size: {}, offset: {}", size_read,
+                   file_size, offset);
 
       uint32_t chunk_seq;
       uint16_t chunk_size;
@@ -431,6 +539,9 @@ public:
         spdlog::error("Cannot encrypt filename");
         return -EIO;
       }
+
+      spdlog::info("chunk_name inputs: node_id={} seq={}", node_id, seq);
+
       spdlog::info("Encrypted chunkpath: {}", filename);
 
       int chunk_fd = openat(self->store.getFilepathFD(), filename, O_RDONLY);
@@ -477,6 +588,8 @@ public:
       munmap(mapping, chunkstat.st_size);
     }
 
+    spdlog::info("Reading, from disk: {}, from zeros: {}", size_to_read,
+                 size_read - size_to_read);
     memset(buf + size_to_read, 0, size_read - size_to_read);
 
     return size_read;
@@ -1022,7 +1135,7 @@ public:
     return 0;
   }
 
-  static int ctyptex_truncate(const char *path, off_t size,
+  static int cryptex_truncate(const char *path, off_t size,
                               struct fuse_file_info *fi) {
     (void)fi;
     spdlog::info("EVENT: truncate {}", path);
@@ -1565,9 +1678,10 @@ public:
       .rmdir = cryptex_rmdir,
       .symlink = cryptex_symlink,
       .rename = cryptex_rename,
-      .truncate = ctyptex_truncate,
+      .truncate = cryptex_truncate,
       .open = hello_open,
       .read = hello_read,
+      .write = cryptex_write,
       .statfs = cryptex_statfs,
       .readdir = hello_readdir,
       .init = hello_init,
@@ -1588,8 +1702,8 @@ public:
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
-    char *argv[] = {(char *)"cryptex", nullptr};
-    struct fuse_args args = FUSE_ARGS_INIT(1, argv);
+    char *argv[] = {(char *)"cryptex", (char *)"-d", nullptr};
+    struct fuse_args args = FUSE_ARGS_INIT(2, argv);
     int ret = 1;
 
     this->uid = getuid();

@@ -55,7 +55,7 @@ public:
         "PRAGMA temp_store = MEMORY;\n"
         "PRAGMA foreign_keys = ON;\n"
         "CREATE TABLE nodes (\n"
-        "  id         INTEGER PRIMARY KEY,\n"
+        "  id         INTEGER PRIMARY KEY AUTOINCREMENT,\n"
         "  parent_id  INTEGER REFERENCES nodes(id),\n"
         "  name       TEXT    NOT NULL,\n"
         "  symlinkto  TEXT    DEFAULT NULL,\n"

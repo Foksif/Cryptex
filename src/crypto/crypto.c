@@ -1,6 +1,8 @@
+#define _DEFAULT_SOURCE
 
 #include <cryptex/crypto/crypto.h>
 
+#include <endian.h>
 #include <limits.h>
 #include <stdio.h>
 
@@ -211,14 +213,40 @@ err: {
   return 1;
 }
 
-int encrypt_filename(const uint64_t id, const uint32_t seq,
+struct nonce_struct {
+  uint8_t nonce[NONCE_SIZE];
+};
+#if NONCE_SIZE != 16
+#error INVALID NONCE_SIZE
+#endif
+
+struct nonce_struct encrypt_filename_nonce(const uint64_t id,
+                                           const uint32_t seq) {
+  struct nonce_struct nonce;
+
+  uint64_t *nonce64 = (uint64_t *)&nonce.nonce;
+  nonce64[0] = id;
+  nonce64[1] = id;
+
+  uint32_t *nonce32 = (uint32_t *)&nonce.nonce;
+  nonce32[0] += seq;
+  nonce32[1] += seq;
+  nonce32[2] += seq;
+  nonce32[3] += seq;
+
+  return nonce;
+}
+
+int encrypt_filename(const uint64_t idh, const uint32_t seqh,
                      const unsigned char dek[32], char filename[16]) {
+  uint64_t id = htole64(idh);
+  uint64_t seq = htole32(seqh);
+
   uint8_t buf[sizeof(id) + sizeof(seq)];
   memcpy(buf, &id, sizeof(id));
   memcpy(buf + sizeof(id), &seq, sizeof(seq));
 
-  unsigned char nonce[NONCE_SIZE];
-  memset(nonce, 0, sizeof(nonce));
+  struct nonce_struct nonce = encrypt_filename_nonce(id, seq);
 
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (ctx == NULL) {
@@ -230,7 +258,7 @@ int encrypt_filename(const uint64_t id, const uint32_t seq,
   int ciphertext_len = 0;
 
   unsigned char encbuf[12];
-  if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), NULL, dek, nonce) != 1) {
+  if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), NULL, dek, nonce.nonce) != 1) {
     fprintf(stderr, "[encrypt] ERROR: EVP_EncryptInit_ex failed\n");
     goto err_ctx;
   }
