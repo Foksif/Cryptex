@@ -1,7 +1,7 @@
 # CryptexFS
 
 <p align="center">
-  <img src="ctyptex.png" alt="CryptexFS" width="100%" />
+  <img src="cryptex.png" alt="CryptexFS" width="100%" />
 </p>
 
 ![Platform](https://img.shields.io/badge/platform-Linux-222?style=flat-square&logo=linux)
